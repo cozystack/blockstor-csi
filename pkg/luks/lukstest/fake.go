@@ -42,6 +42,8 @@ type Host struct {
 	EncryptMax     int
 	// FailEncrypt makes reencrypt --encrypt fail after writing the header.
 	FailEncrypt bool
+	// Handlers run other binaries, such as mkfs.ext4 or drbdsetup.
+	Handlers map[string]func(c luks.Command) luks.CommandResult
 }
 
 // NewHost returns a host without devices.
@@ -128,6 +130,10 @@ func (f *Host) Run(ctx context.Context, c luks.Command) (luks.CommandResult, err
 	defer f.mu.Unlock()
 
 	f.Calls = append(f.Calls, c)
+
+	if h := f.Handlers[c.Name]; h != nil {
+		return h(c), nil
+	}
 
 	last := func() string { return c.Args[len(c.Args)-1] }
 
