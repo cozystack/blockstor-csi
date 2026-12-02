@@ -4,12 +4,12 @@
 # See patches/ and ../docs/tenant-key-encryption.md.
 FROM --platform=$BUILDPLATFORM golang:1.26 AS builder
 
-ARG VERSION=v6.4.0
+ARG UPSTREAM_VERSION=v6.4.0
 ARG TARGETOS
 ARG TARGETARCH
 
 WORKDIR /src
-RUN git clone --depth 1 --branch ${VERSION} https://github.com/kubernetes-csi/external-provisioner.git .
+RUN git clone --depth 1 --branch ${UPSTREAM_VERSION} https://github.com/kubernetes-csi/external-provisioner.git .
 
 COPY patches /patches
 RUN git apply /patches/*.diff
@@ -17,7 +17,7 @@ RUN git apply /patches/*.diff
 RUN go test ./pkg/controller/
 
 RUN GOOS=$TARGETOS GOARCH=$TARGETARCH CGO_ENABLED=0 \
-    go build -ldflags "-X main.version=${VERSION}-blockstor -extldflags -static" \
+    go build -ldflags "-X main.version=${UPSTREAM_VERSION}-blockstor -extldflags -static" \
     -o /csi-provisioner ./cmd/csi-provisioner
 
 FROM gcr.io/distroless/static:latest
