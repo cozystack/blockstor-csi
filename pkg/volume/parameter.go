@@ -51,6 +51,7 @@ const (
 	nfsservicename
 	nfssquash
 	nfsrecoveryvolumesize
+	relocateafterclone
 )
 
 // Parameters configuration for linstor volumes.
@@ -122,6 +123,8 @@ type Parameters struct {
 	// IOQoSLimits holds the IO QoS limits parsed from the qos.linbit.com/* parameters. They are stored on
 	// the LINSTOR resource definition and passed to the nri-volume-qos plugin via VolumeAttachment metadata.
 	IOQoSLimits meta.Limits
+	// RelocateAfterClone triggers asynchronous relocation of replicas to optimal nodes after cloning.
+	RelocateAfterClone bool
 }
 
 const DefaultDisklessStoragePoolName = "DfltDisklessStorPool"
@@ -144,6 +147,7 @@ func NewParameters(params map[string]string, topologyPrefix string) (Parameters,
 		NfsServiceName:         "linstor-csi-nfs",
 		NfsSquash:              "no_root_squash",
 		NfsRecoveryVolumeBytes: 300 * 1024 * 1024,
+		RelocateAfterClone:     true,
 	}
 
 	limits, err := meta.ParseLimits(params)
@@ -298,6 +302,13 @@ func NewParameters(params map[string]string, topologyPrefix string) (Parameters,
 			}
 
 			p.NfsRecoveryVolumeBytes = s.Value()
+		case relocateafterclone:
+			val, err := strconv.ParseBool(v)
+			if err != nil {
+				return p, err
+			}
+
+			p.RelocateAfterClone = val
 		}
 	}
 
