@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Cozystack Authors.
 
-package luks
+package luks_test
 
 import (
 	"bytes"
@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/piraeusdatastore/linstor-csi/pkg/luks"
 )
 
 var testSalt = strings.Repeat("s", 32)
@@ -42,21 +44,21 @@ func TestDeriveKeyMatchesRFC5869(t *testing.T) {
 		{"x", strings.Repeat("\x00", 16)},
 		{strings.Repeat("long passphrase ", 64), "\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10"},
 	} {
-		got, err := DeriveKey([]byte(tc.pass), []byte(tc.salt))
+		got, err := luks.DeriveKey([]byte(tc.pass), []byte(tc.salt))
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		want := hkdfReference([]byte(tc.pass), []byte(tc.salt), []byte(HKDFInfo), KeySize)
+		want := hkdfReference([]byte(tc.pass), []byte(tc.salt), []byte(luks.HKDFInfo), luks.KeySize)
 		if !bytes.Equal(got, want) {
-			t.Fatalf("DeriveKey(%q) = %x, want %x", tc.pass, got, want)
+			t.Fatalf("luks.DeriveKey(%q) = %x, want %x", tc.pass, got, want)
 		}
 	}
 }
 
 // The derivation is part of the on-disk format: a change locks every volume.
 func TestDeriveKeyGolden(t *testing.T) {
-	got, err := DeriveKey([]byte("correct horse battery staple"), []byte(testSalt))
+	got, err := luks.DeriveKey([]byte("correct horse battery staple"), []byte(testSalt))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,8 +70,8 @@ func TestDeriveKeyGolden(t *testing.T) {
 }
 
 func TestDeriveKeyDependsOnSalt(t *testing.T) {
-	a, _ := DeriveKey([]byte("same"), []byte(testSalt))
-	b, _ := DeriveKey([]byte("same"), []byte(strings.Repeat("t", 32)))
+	a, _ := luks.DeriveKey([]byte("same"), []byte(testSalt))
+	b, _ := luks.DeriveKey([]byte("same"), []byte(strings.Repeat("t", 32)))
 
 	if bytes.Equal(a, b) {
 		t.Fatal("a new salt must give a new key: that is what makes deleting the Secret final")
@@ -77,7 +79,7 @@ func TestDeriveKeyDependsOnSalt(t *testing.T) {
 }
 
 func TestKeyringFromSecret(t *testing.T) {
-	k, err := KeyringFromSecret(map[string]string{
+	k, err := luks.KeyringFromSecret(map[string]string{
 		"passphrase":    "new one",
 		"passphrase.b2": "older",
 		"passphrase.a1": "oldest",
@@ -102,20 +104,20 @@ func TestKeyringFromSecret(t *testing.T) {
 		t.Fatalf("retired = %v", ids)
 	}
 
-	want, _ := DeriveKey([]byte("older"), []byte(testSalt))
+	want, _ := luks.DeriveKey([]byte("older"), []byte(testSalt))
 	if !bytes.Equal(k.Retired()[1].Key(), want) {
 		t.Fatal("retired key not derived with the shared salt")
 	}
 }
 
 func TestKeyringWithoutKeyID(t *testing.T) {
-	k, err := KeyringFromSecret(map[string]string{"passphrase": "p", "salt": testSalt})
+	k, err := luks.KeyringFromSecret(map[string]string{"passphrase": "p", "salt": testSalt})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if k.Current().ID != VersionUnknown {
-		t.Fatalf("current ID = %q, want %q", k.Current().ID, VersionUnknown)
+	if k.Current().ID != luks.VersionUnknown {
+		t.Fatalf("current ID = %q, want %q", k.Current().ID, luks.VersionUnknown)
 	}
 }
 
@@ -130,9 +132,9 @@ func TestKeyringRejects(t *testing.T) {
 		"empty retired":     {"passphrase": "p", "salt": testSalt, "passphrase.a": ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := KeyringFromSecret(data)
-			if !errors.Is(err, ErrInvalidSecret) {
-				t.Fatalf("err = %v, want ErrInvalidSecret", err)
+			_, err := luks.KeyringFromSecret(data)
+			if !errors.Is(err, luks.ErrInvalidSecret) {
+				t.Fatalf("err = %v, want luks.ErrInvalidSecret", err)
 			}
 
 			for _, v := range data {
@@ -145,7 +147,7 @@ func TestKeyringRejects(t *testing.T) {
 }
 
 func TestVersionNeverPrintsKey(t *testing.T) {
-	k, err := KeyringFromSecret(map[string]string{"passphrase": "p", "salt": testSalt, "key-id": "id1"})
+	k, err := luks.KeyringFromSecret(map[string]string{"passphrase": "p", "salt": testSalt, "key-id": "id1"})
 	if err != nil {
 		t.Fatal(err)
 	}

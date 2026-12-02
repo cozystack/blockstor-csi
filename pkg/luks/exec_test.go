@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Cozystack Authors.
 
-package luks
+package luks_test
 
 import (
 	"context"
 	"testing"
+
+	"github.com/piraeusdatastore/linstor-csi/pkg/luks"
+	"github.com/piraeusdatastore/linstor-csi/pkg/luks/lukstest"
 )
 
 func TestOSExecutorPassesStdinAndExtraFiles(t *testing.T) {
-	res, err := OSExecutor{Env: []string{"FOO=bar"}}.Run(context.Background(), Command{
+	res, err := luks.OSExecutor{Env: []string{"FOO=bar"}}.Run(context.Background(), luks.Command{
 		Name:       "sh",
 		Args:       []string{"-c", `cat; printf '|'; cat <&3; printf '|'; cat <&4; printf '|%s' "$FOO"; exit 3`},
 		Stdin:      []byte("in"),
@@ -30,10 +33,10 @@ func TestProbe(t *testing.T) {
 		{"crypto_LUKS", "crypto_LUKS"},
 		{"PTTYPE=dos", "partition table dos"},
 	} {
-		h := newFakeHost()
-		h.addDev("/dev/x", tc.sig)
+		h := lukstest.NewHost()
+		h.AddDev("/dev/x", tc.sig)
 
-		got, err := (&Cryptsetup{Exec: h}).Probe(context.Background(), "/dev/x")
+		got, err := (&luks.Cryptsetup{Exec: h}).Probe(context.Background(), "/dev/x")
 		if err != nil || got != tc.want {
 			t.Fatalf("Probe(%q) = %q, %v", tc.sig, got, err)
 		}
@@ -41,10 +44,10 @@ func TestProbe(t *testing.T) {
 }
 
 func TestCommandErrorCarriesNoStdin(t *testing.T) {
-	h := newFakeHost()
-	h.addDev("/dev/x", "")
+	h := lukstest.NewHost()
+	h.AddDev("/dev/x", "")
 
-	err := (&Cryptsetup{Exec: h}).Open(context.Background(), "/dev/x", "n", []byte("SECRET-KEY"))
+	err := (&luks.Cryptsetup{Exec: h}).Open(context.Background(), "/dev/x", "n", []byte("SECRET-KEY"))
 	if err == nil {
 		t.Fatal("expected an error")
 	}
