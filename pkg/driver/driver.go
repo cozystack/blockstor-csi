@@ -591,6 +591,7 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	// what was asked for; the volume reports only the payload. LINSTOR must not
 	// create a filesystem: it would land below LUKS, in plaintext.
 	volumeFsType := fsType
+
 	if enc != nil {
 		volumeBytes[0] += enc.reserveBytes
 		volumeFsType = ""

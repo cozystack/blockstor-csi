@@ -519,6 +519,7 @@ func TestEncryptOneAtATime(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 
 	pending := 0
+
 	for _, s := range stores {
 		st, _ := s.Load(context.Background())
 		if st.Phase == luks.PhaseEncryptPending {

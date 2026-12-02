@@ -52,7 +52,7 @@ func TestCommandErrorCarriesNoStdin(t *testing.T) {
 		t.Fatal("expected an error")
 	}
 
-	if got := err.Error(); len(got) == 0 || contains(got, "SECRET-KEY") {
+	if got := err.Error(); got == "" || contains(got, "SECRET-KEY") {
 		t.Fatalf("error = %q", got)
 	}
 }

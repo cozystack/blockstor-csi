@@ -146,6 +146,7 @@ func ConfigureEncryption(opts EncryptionOptions) func(*Driver) error {
 
 func (e *encryption) lock(key string) func() {
 	e.mu.Lock()
+
 	l, ok := e.locks[key]
 	if !ok {
 		l = &sync.Mutex{}

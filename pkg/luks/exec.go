@@ -60,6 +60,7 @@ var DefaultEnv = []string{"DM_DISABLE_UDEV=1"}
 
 func (e OSExecutor) Run(ctx context.Context, c Command) (CommandResult, error) {
 	cmd := exec.CommandContext(ctx, c.Name, c.Args...)
+
 	cmd.Env = append(os.Environ(), e.Env...)
 
 	if c.Stdin != nil {

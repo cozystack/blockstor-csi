@@ -408,6 +408,7 @@ func TestResolverRefusesCDIMismatches(t *testing.T) {
 		"storage class": func(_, target *corev1.PersistentVolumeClaim, _ *unstructured.Unstructured) bool {
 			other := "replicated"
 			target.Spec.StorageClassName = &other
+
 			return true
 		},
 		"data volume elsewhere": func(_, _ *corev1.PersistentVolumeClaim, vcs *unstructured.Unstructured) bool {
@@ -424,6 +425,7 @@ func TestResolverRefusesCDIMismatches(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			tmp, target, vcs := cdiClone()
+
 			var dyn []runtime.Object
 
 			if mutate(tmp, target, vcs) {
