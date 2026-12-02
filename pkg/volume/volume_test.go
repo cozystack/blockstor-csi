@@ -523,3 +523,27 @@ func TestParameters_ToResourceGroupModify(t *testing.T) {
 		})
 	}
 }
+
+func TestNewParametersEncryptionMode(t *testing.T) {
+	for _, tc := range []struct {
+		value   string
+		mode    string
+		enabled bool
+		wantErr bool
+	}{
+		{value: "tenant-key", mode: volume.EncryptionTenantKey},
+		{value: "raw-ciphertext", mode: volume.EncryptionRawCiphertext},
+		{value: "true", enabled: true},
+		{value: "false"},
+		{value: "tenant", wantErr: true},
+	} {
+		p, err := volume.NewParameters(map[string]string{"linstor.csi.linbit.com/encryption": tc.value}, "")
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("%q: err = %v", tc.value, err)
+		}
+
+		if err == nil && (p.EncryptionMode != tc.mode || p.Encryption != tc.enabled) {
+			t.Fatalf("%q: mode = %q enabled = %v", tc.value, p.EncryptionMode, p.Encryption)
+		}
+	}
+}
