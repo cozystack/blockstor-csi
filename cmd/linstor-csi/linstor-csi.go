@@ -219,6 +219,11 @@ func main() {
 		}
 	}
 
+	// cryptsetup keeps metadata locks here; /run may be an empty tmpfs.
+	if err := os.MkdirAll("/run/cryptsetup", 0o700); err != nil {
+		log.Warnf("Failed to create the cryptsetup lock directory: %s", err)
+	}
+
 	encOpts := driver.EncryptionOptions{
 		PlatformNamespaces: strings.Split(*encryptionPlatformNS, ","),
 		Exec:               luks.OSExecutor{Env: luks.DefaultEnv},
