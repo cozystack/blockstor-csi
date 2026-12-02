@@ -148,6 +148,7 @@ func main() {
 		client.LogOut(logOut),
 		client.PropertyNamespace(*propNs),
 		client.LabelBySP(*labelBySP),
+		client.ConfigureKubernetesIfAvailable(),
 	)
 	if err != nil {
 		log.Fatal(err)

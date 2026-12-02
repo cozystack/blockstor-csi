@@ -46,6 +46,8 @@ import (
 	"github.com/pborman/uuid"
 	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/mount-utils"
 	utilexec "k8s.io/utils/exec"
@@ -73,6 +75,9 @@ type Linstor struct {
 	mounter        mount.Interface
 	resizer        *mount.ResizeFs
 	labelBySP      bool
+	// nodeSchedulable reports whether new pods can be scheduled on a node.
+	// It is nil when not running in Kubernetes: every node then counts as schedulable.
+	nodeSchedulable func(ctx context.Context, node string) (bool, error)
 }
 
 // NewLinstor returns a high-level linstor client for CSI applications to interact with
@@ -122,6 +127,34 @@ func APIClient(c *lc.HighLevelClient) func(*Linstor) error {
 	return func(l *Linstor) error {
 		cp := l.client
 		*cp = *c
+		return nil
+	}
+}
+
+// ConfigureKubernetesIfAvailable lets the client read Kubernetes Node objects, so that a snapshot is
+// not restored on a cordoned node when another node holds it. Outside of Kubernetes it does nothing.
+func ConfigureKubernetesIfAvailable() func(*Linstor) error {
+	return func(l *Linstor) error {
+		cl, _, err := utils.KubernetesClient()
+		if err != nil {
+			// Not running in kubernetes
+			return nil
+		}
+
+		l.nodeSchedulable = func(ctx context.Context, node string) (bool, error) {
+			n, err := cl.CoreV1().Nodes().Get(ctx, node, metav1.GetOptions{})
+			if err != nil {
+				if apierrors.IsNotFound(err) {
+					// A LINSTOR node without a Kubernetes Node: nothing says it is cordoned.
+					return true, nil
+				}
+
+				return true, err
+			}
+
+			return !n.Spec.Unschedulable, nil
+		}
+
 		return nil
 	}
 }
@@ -1834,34 +1867,29 @@ func (s *Linstor) reconcileSnapshotResources(ctx context.Context, snapshot *volu
 		return fmt.Errorf("snapshot '%s' not deployed on any node", snap.Name)
 	}
 
-	// Collect available snapshot nodes, preferring those matching the topology hints.
-	var preferred, available []string
+	// Collect the snapshot nodes LINSTOR can restore on, and whether Kubernetes can schedule pods there.
+	var available []string
+	schedulable := make(map[string]bool, len(snap.Nodes))
 	for _, snapNode := range snap.Nodes {
 		if err := s.NodeAvailable(ctx, snapNode); err != nil {
 			logger.WithField("selected node candidate", snapNode).WithError(err).Debug("node is not available")
 			continue
 		}
 
-		if slices.Contains(preferredNodes, snapNode) {
-			preferred = append(preferred, snapNode)
-		}
-
 		available = append(available, snapNode)
+		schedulable[snapNode] = true
+
+		if s.nodeSchedulable != nil {
+			ok, err := s.nodeSchedulable(ctx, snapNode)
+			if err != nil {
+				logger.WithField("selected node candidate", snapNode).WithError(err).Warn("could not check if node is cordoned, assuming it is not")
+			}
+
+			schedulable[snapNode] = ok
+		}
 	}
 
-	// Pick a random node from preferred candidates, falling back to any available node.
-	// Randomization distributes restore load across snapshot nodes, preventing all
-	// clones of the same source from concentrating on a single node.
-	candidates := preferred
-	if len(candidates) == 0 {
-		candidates = available
-	}
-
-	var selectedNode string
-	if len(candidates) > 0 {
-		selectedNode = candidates[rand.Intn(len(candidates))]
-	}
-
+	selectedNode := selectRestoreNode(available, preferredNodes, func(node string) bool { return schedulable[node] })
 	if selectedNode == "" {
 		return fmt.Errorf("no node [%s] available for snapshot '%s'", strings.Join(snap.Nodes, ","), snap.Name)
 	}
@@ -2166,6 +2194,43 @@ func (s *Linstor) relocateResources(ctx context.Context, volID, rgName string) e
 	}
 
 	return nil
+}
+
+// selectRestoreNode picks the node a snapshot is restored on, among the available nodes holding it.
+//
+// The restored volume is pinned to that node, so the consumer pod has to run there:
+//   - preferredNodes[0] is the node the scheduler selected for a WaitForFirstConsumer volume. If it holds the
+//     snapshot, restoring there lets the pod start without another scheduling round.
+//   - Otherwise a random node is picked, which spreads restores of the same source across its snapshot nodes.
+//     Cordoned nodes are skipped as long as another node holds the snapshot: a pod can never be scheduled on
+//     them, so a volume restored there stays unusable until the node is uncordoned.
+//
+// Nodes in preferredNodes come first, but a schedulable node outside them wins over a cordoned one inside them.
+func selectRestoreNode(available, preferredNodes []string, schedulable func(node string) bool) string {
+	isPreferred := func(node string) bool { return slices.Contains(preferredNodes, node) }
+	both := func(node string) bool { return isPreferred(node) && schedulable(node) }
+
+	var candidates []string
+	for _, keep := range []func(string) bool{both, schedulable, isPreferred} {
+		candidates = slices.DeleteFunc(slices.Clone(available), func(node string) bool { return !keep(node) })
+		if len(candidates) > 0 {
+			break
+		}
+	}
+
+	if len(candidates) == 0 {
+		candidates = available
+	}
+
+	if len(candidates) == 0 {
+		return ""
+	}
+
+	if len(preferredNodes) > 0 && slices.Contains(candidates, preferredNodes[0]) {
+		return preferredNodes[0]
+	}
+
+	return candidates[rand.Intn(len(candidates))]
 }
 
 // FindSnapsByID searches the snapshot in the backend
