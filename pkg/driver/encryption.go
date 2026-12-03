@@ -8,19 +8,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 
 	lc "github.com/LINBIT/golinstor"
-	"github.com/LINBIT/golinstor/devicelayerkind"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/sirupsen/logrus"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
@@ -40,6 +36,9 @@ const (
 	PropEncryptionUUID        = encryptionPropPrefix + "luks-uuid"
 	PropEncryptionKeyVersions = encryptionPropPrefix + "key-versions"
 	PropEncryptionMkfsParams  = encryptionPropPrefix + "mkfs-params"
+	// PropEncryptionReserveBytes is the space provisioned above the reported
+	// capacity, for the LUKS header (or for a decrypted copy's larger source).
+	PropEncryptionReserveBytes = encryptionPropPrefix + "reserve-bytes"
 
 	// propUnset stands for "no value": a clone inherits its source's
 	// properties, so every key is always written rather than left out.
@@ -198,244 +197,6 @@ func drbdPeerPrimary(ctx context.Context, exec luks.Executor, resource string) (
 	}
 
 	return false, nil
-}
-
-// encryptionPlan is what CreateVolume decided for a tenant-key or
-// raw-ciphertext volume.
-type encryptionPlan struct {
-	mode         string
-	owner        string
-	reserveBytes int64
-	props        map[string]string
-}
-
-func (p *encryptionPlan) volumeContext() map[string]string {
-	m := map[string]string{VolumeContextEncryption: p.mode}
-	if p.mode == volume.EncryptionTenantKey {
-		m[VolumeContextSecretNamespace] = p.owner
-	}
-
-	return m
-}
-
-func orUnset(s string) string {
-	if s == "" {
-		return propUnset
-	}
-
-	return s
-}
-
-func fromProp(s string) string {
-	if s == propUnset {
-		return ""
-	}
-
-	return s
-}
-
-// sourceEncryption returns the encryption properties of the volume a request
-// copies from, nil when it copies from nothing.
-func (d *Driver) sourceEncryption(ctx context.Context, req *csi.CreateVolumeRequest, targetMode string) (map[string]string, bool, error) {
-	src := req.GetVolumeContentSource()
-	if src == nil {
-		return nil, false, nil
-	}
-
-	var rdName string
-
-	switch {
-	case src.GetSnapshot() != nil:
-		snaps, err := d.encryption.backend.FindSnapsByID(ctx, src.GetSnapshot().GetSnapshotId())
-		if err != nil {
-			return nil, false, status.Errorf(codes.Internal, "CreateVolume failed for %s: %v", req.GetName(), err)
-		}
-
-		if len(snaps) != 1 {
-			// createNewVolume reports a missing or ambiguous snapshot.
-			return nil, false, nil
-		}
-
-		rdName = snaps[0].SourceName
-	case src.GetVolume() != nil:
-		id, err := volume.ParseVolumeId(src.GetVolume().GetVolumeId())
-		if err != nil {
-			return nil, false, nil
-		}
-
-		rdName = id.ResourceName
-	default:
-		return nil, false, nil
-	}
-
-	props, err := d.encryption.backend.ResourceDefinitionProps(ctx, rdName)
-	if err != nil {
-		if targetMode == "" {
-			// A plain copy of something we cannot inspect behaves as before.
-			return nil, true, nil
-		}
-
-		return nil, true, status.Errorf(codes.FailedPrecondition, "CreateVolume failed for %s: cannot tell whether source %s is encrypted: %v", req.GetName(), rdName, err)
-	}
-
-	return props, true, nil
-}
-
-// planEncryption validates a request against the class and its content
-// source and decides the volume's initial encryption state. It returns nil
-// for a plain volume.
-func (d *Driver) planEncryption(ctx context.Context, req *csi.CreateVolumeRequest, params *volume.Parameters, fsType string, nfsExport bool) (*encryptionPlan, error) {
-	mode := params.EncryptionMode
-
-	if d.encryption == nil {
-		if mode != "" {
-			return nil, status.Errorf(codes.FailedPrecondition, "CreateVolume failed for %s: encryption %q is not enabled in this driver", req.GetName(), mode)
-		}
-
-		return nil, nil
-	}
-
-	srcProps, hasSource, err := d.sourceEncryption(ctx, req, mode)
-	if err != nil {
-		return nil, err
-	}
-
-	srcMode := srcProps[PropEncryptionMode]
-
-	if mode == "" {
-		if srcMode != "" {
-			return nil, status.Errorf(codes.InvalidArgument, "CreateVolume failed for %s: the source is a %s volume; a copy in a class without that encryption would hold ciphertext nobody can open there", req.GetName(), srcMode)
-		}
-
-		return nil, nil
-	}
-
-	if slices.Contains(params.LayerList, devicelayerkind.Luks) {
-		return nil, status.Errorf(codes.InvalidArgument, "CreateVolume failed for %s: encryption %q opens LUKS above DRBD; remove luks from the layer list", req.GetName(), mode)
-	}
-
-	if nfsExport {
-		return nil, status.Errorf(codes.InvalidArgument, "CreateVolume failed for %s: encryption %q does not support ReadWriteMany filesystem volumes", req.GetName(), mode)
-	}
-
-	if mode == volume.EncryptionRawCiphertext && fsType != "" {
-		return nil, status.Errorf(codes.InvalidArgument, "CreateVolume failed for %s: %q volumes hold ciphertext and are block volumes only", req.GetName(), mode)
-	}
-
-	pvcNamespace := req.GetParameters()[ParameterCsiPvcNamespace]
-	pvcName := req.GetParameters()[ParameterCsiPvcName]
-
-	if pvcNamespace == "" || pvcName == "" {
-		return nil, status.Errorf(codes.FailedPrecondition, "CreateVolume failed for %s: encryption %q needs the PVC namespace; run external-provisioner with --extra-create-metadata", req.GetName(), mode)
-	}
-
-	if d.encryption.kube == nil || d.encryption.resolver == nil {
-		return nil, status.Errorf(codes.FailedPrecondition, "CreateVolume failed for %s: encryption %q needs the driver to run in Kubernetes", req.GetName(), mode)
-	}
-
-	if mode == volume.EncryptionTenantKey {
-		if err := d.checkTenantKeyClass(ctx, pvcNamespace, pvcName); err != nil {
-			return nil, status.Errorf(codes.InvalidArgument, "CreateVolume failed for %s: %v", req.GetName(), err)
-		}
-	}
-
-	res, err := d.encryption.resolver.resolve(ctx, pvcNamespace, pvcName)
-	if err != nil {
-		return nil, status.Errorf(codes.FailedPrecondition, "CreateVolume failed for %s: %v", req.GetName(), err)
-	}
-
-	plan := &encryptionPlan{
-		mode:  mode,
-		owner: res.Namespace,
-		props: map[string]string{
-			PropEncryptionMode:        mode,
-			PropEncryptionOwner:       res.Namespace,
-			PropEncryptionPhase:       propUnset,
-			PropEncryptionUUID:        propUnset,
-			PropEncryptionKeyVersions: propUnset,
-			PropEncryptionMkfsParams:  orUnset(params.FSOpts),
-		},
-	}
-
-	if mode == volume.EncryptionTenantKey {
-		plan.reserveBytes = luks.EncryptReserveBytes
-	}
-
-	if srcMode != "" {
-		if srcOwner := srcProps[PropEncryptionOwner]; srcOwner != res.Namespace {
-			return nil, status.Errorf(codes.InvalidArgument, "CreateVolume failed for %s: the source is under the key of namespace %q, the new volume belongs to %q; clones and restores cannot cross namespaces", req.GetName(), srcOwner, res.Namespace)
-		}
-	}
-
-	var phase luks.Phase
-
-	switch {
-	case mode == volume.EncryptionRawCiphertext:
-		// Never opened, never formatted.
-	case srcMode == volume.EncryptionTenantKey:
-		// The copy carries the source's header: same key, same state.
-		phase = luks.Phase(fromProp(srcProps[PropEncryptionPhase]))
-		if phase == luks.PhaseNone {
-			phase = luks.PhaseReady
-		}
-
-		plan.props[PropEncryptionUUID] = orUnset(fromProp(srcProps[PropEncryptionUUID]))
-		plan.props[PropEncryptionKeyVersions] = orUnset(fromProp(srcProps[PropEncryptionKeyVersions]))
-	case srcMode == volume.EncryptionRawCiphertext:
-		// A ciphertext copy put back: the header in it is the original's.
-		phase = luks.PhaseReady
-		plan.props[PropEncryptionUUID] = orUnset(fromProp(srcProps[PropEncryptionUUID]))
-		plan.props[PropEncryptionKeyVersions] = orUnset(fromProp(srcProps[PropEncryptionKeyVersions]))
-	case hasSource:
-		// A plain image, typically a golden image: encrypted in place on the
-		// first stage, into the space reserved at the end.
-		phase = luks.PhaseEncryptPending
-	case res.Kind == resolvedVeleroDownload:
-		// Velero writes the backed-up ciphertext, header included, into the
-		// raw device before the volume reaches the tenant.
-		phase = luks.PhaseRawRestore
-	default:
-		phase = luks.PhaseNew
-	}
-
-	plan.props[PropEncryptionPhase] = orUnset(string(phase))
-
-	return plan, nil
-}
-
-// checkTenantKeyClass refuses a class whose node-stage Secret does not come
-// from the claim's own namespace: such a class would put every tenant on it
-// under one key.
-func (d *Driver) checkTenantKeyClass(ctx context.Context, namespace, name string) error {
-	pvc, err := d.encryption.kube.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("failed to read PVC %s/%s: %w", namespace, name, err)
-	}
-
-	if pvc.Spec.StorageClassName == nil || *pvc.Spec.StorageClassName == "" {
-		return fmt.Errorf("PVC %s/%s names no storage class", namespace, name)
-	}
-
-	sc, err := d.encryption.kube.StorageV1().StorageClasses().Get(ctx, *pvc.Spec.StorageClassName, metav1.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("failed to read storage class %s: %w", *pvc.Spec.StorageClassName, err)
-	}
-
-	if sc.Parameters[scNodeStageSecretName] == "" {
-		return fmt.Errorf("storage class %s sets encryption %q but no %s", sc.Name, volume.EncryptionTenantKey, scNodeStageSecretName)
-	}
-
-	if sc.Parameters[scNodeStageSecretNamespace] != scPVCNamespaceTemplate {
-		return fmt.Errorf("storage class %s must set %s to %q, so that each volume uses the key of its own namespace", sc.Name, scNodeStageSecretNamespace, scPVCNamespaceTemplate)
-	}
-
-	for _, key := range scNodeSecretNamespaces {
-		if v, ok := sc.Parameters[key]; ok && v != scPVCNamespaceTemplate {
-			return fmt.Errorf("storage class %s must set %s to %q", sc.Name, key, scPVCNamespaceTemplate)
-		}
-	}
-
-	return nil
 }
 
 // rdStateStore keeps luks.State on the resource definition.
@@ -751,22 +512,4 @@ func (d *Driver) expandTenantKey(ctx context.Context, volID volume.ID, requiredB
 	}
 
 	return true, nil
-}
-
-// withEncryption reports the payload size of an encrypted volume and adds its
-// encryption to the volume context.
-func withEncryption(resp *csi.CreateVolumeResponse, plan *encryptionPlan) *csi.CreateVolumeResponse {
-	if plan == nil || resp.GetVolume() == nil {
-		return resp
-	}
-
-	resp.Volume.CapacityBytes -= plan.reserveBytes
-
-	if resp.Volume.VolumeContext == nil {
-		resp.Volume.VolumeContext = map[string]string{}
-	}
-
-	maps.Copy(resp.Volume.VolumeContext, plan.volumeContext())
-
-	return resp
 }

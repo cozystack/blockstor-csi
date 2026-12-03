@@ -52,7 +52,6 @@ import (
 
 	"github.com/piraeusdatastore/linstor-csi/pkg/client"
 	"github.com/piraeusdatastore/linstor-csi/pkg/linstor"
-	"github.com/piraeusdatastore/linstor-csi/pkg/luks"
 	"github.com/piraeusdatastore/linstor-csi/pkg/utils"
 	"github.com/piraeusdatastore/linstor-csi/pkg/volume"
 )
@@ -625,7 +624,7 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	if existingVolume != nil && strings.HasPrefix(existingVolume.Properties[linstor.PropertyProvisioningCompletedBy], "linstor-csi") {
 		log.WithField("existingVolume", existingVolume).Info("volume already present")
 
-		if enc != nil && existingVolume.Properties[PropEncryptionMode] != enc.mode {
+		if enc != nil && fromProp(existingVolume.Properties[PropEncryptionMode]) != enc.mode {
 			return nil, status.Errorf(codes.AlreadyExists, "CreateVolume failed for %s: volume already present with encryption %q, wanted %q",
 				volId, existingVolume.Properties[PropEncryptionMode], enc.mode)
 		}
@@ -1501,9 +1500,8 @@ func (d *Driver) ControllerExpandVolume(ctx context.Context, req *csi.Controller
 	}
 
 	tenantKey := existingVolume.Properties[PropEncryptionMode] == volume.EncryptionTenantKey
-	if tenantKey {
-		requiredBytes += luks.EncryptReserveBytes
-	}
+	reserve := reserveBytes(existingVolume.Properties)
+	requiredBytes += reserve
 
 	existingVolume.DeviceBytes[existingVolume.VolumeNumber] = requiredBytes
 
@@ -1526,13 +1524,13 @@ func (d *Driver) ControllerExpandVolume(ctx context.Context, req *csi.Controller
 		// The LUKS mapper on the node has to follow the DRBD device, for block
 		// volumes too.
 		return &csi.ControllerExpandVolumeResponse{
-			CapacityBytes:         existingVolume.Size() - luks.EncryptReserveBytes,
+			CapacityBytes:         existingVolume.Size() - reserve,
 			NodeExpansionRequired: true,
 		}, nil
 	}
 
 	return &csi.ControllerExpandVolumeResponse{
-		CapacityBytes: existingVolume.Size(),
+		CapacityBytes: existingVolume.Size() - reserve,
 		// Skip node expansion for:
 		// * block volumes: normal LINSTOR resize is enough
 		// * NFS export, handled by the NFS exporter

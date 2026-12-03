@@ -43,7 +43,10 @@ type fakeBackend struct {
 }
 
 func newFakeBackend() *fakeBackend {
-	return &fakeBackend{props: map[string]map[string]string{}, inUse: map[string]bool{}, devices: map[string]string{}, snaps: map[string]*volume.Snapshot{}}
+	return &fakeBackend{
+		props: map[string]map[string]string{}, inUse: map[string]bool{}, devices: map[string]string{},
+		snaps: map[string]*volume.Snapshot{},
+	}
 }
 
 func (b *fakeBackend) ResourceDefinitionProps(_ context.Context, rd string) (map[string]string, error) {
@@ -144,7 +147,7 @@ func newTestEnv(t *testing.T, kubeObjs []runtime.Object, dynObjs ...runtime.Obje
 	}, dynObjs...)
 
 	host := lukstest.NewHost()
-	mgr := luks.NewManager(&luks.Cryptsetup{Exec: host}, 1)
+	mgr := luks.NewManager(&luks.Cryptsetup{Exec: host})
 	mgr.SameDevice = func(a, b string) (bool, error) { return a == b, nil }
 
 	backend := newFakeBackend()
@@ -228,7 +231,7 @@ func TestPlanNewTenantKeyVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if plan.owner != "tenant-a" || plan.props[PropEncryptionPhase] != string(luks.PhaseNew) || plan.reserveBytes != luks.EncryptReserveBytes {
+	if plan.owner != "tenant-a" || plan.props[PropEncryptionPhase] != string(luks.PhaseNew) || plan.reserveBytes != luks.ReserveBytes {
 		t.Fatalf("plan = %+v", plan)
 	}
 
@@ -241,7 +244,7 @@ func TestPlanNewTenantKeyVolume(t *testing.T) {
 		t.Fatalf("volume context = %v", vc)
 	}
 
-	resp := withEncryption(&csi.CreateVolumeResponse{Volume: &csi.Volume{CapacityBytes: 1<<30 + luks.EncryptReserveBytes}}, plan)
+	resp := withEncryption(&csi.CreateVolumeResponse{Volume: &csi.Volume{CapacityBytes: 1<<30 + luks.ReserveBytes}}, plan)
 	if resp.Volume.CapacityBytes != 1<<30 {
 		t.Fatalf("capacity = %d: the reserve must not be reported", resp.Volume.CapacityBytes)
 	}
@@ -318,19 +321,6 @@ func TestPlanCloneSameNamespace(t *testing.T) {
 	}
 }
 
-func TestPlanRefusesCrossNamespaceCopies(t *testing.T) {
-	e := newTestEnv(t, []runtime.Object{tenantKeySC(nil), pvc("tenant-a", "copy", tenantKeyClass)})
-	e.backend.props["pvc-src"] = tenantKeyProps("tenant-b", "ready", "u-1")
-	e.backend.snaps["snap-1"] = &volume.Snapshot{SnapshotId: volume.SnapshotId{SourceName: "pvc-src"}}
-
-	for name, src := range map[string]*csi.VolumeContentSource{"clone": volumeSource("pvc-src"), "restore": snapshotSource("snap-1")} {
-		t.Run(name, func(t *testing.T) {
-			_, err := e.d.planEncryption(context.Background(), createReq("tenant-a", "copy", src), params(t, "encryption", "tenant-key"), "", false)
-			wantCode(t, err, codes.InvalidArgument)
-		})
-	}
-}
-
 func TestPlanRefusesEncryptedSourceIntoPlainClass(t *testing.T) {
 	e := newTestEnv(t, nil)
 	e.backend.props["pvc-src"] = tenantKeyProps("tenant-a", "ready", "u-1")
@@ -372,22 +362,63 @@ func cdiClone() (tmp, target *corev1.PersistentVolumeClaim, vcs *unstructured.Un
 	return tmp, target, vcs
 }
 
-func TestPlanGoldenImageClone(t *testing.T) {
-	tmp, target, vcs := cdiClone()
-	e := newTestEnv(t, []runtime.Object{tenantKeySC(nil), tmp, target}, vcs)
-	e.backend.props["pvc-golden"] = map[string]string{}
+func TestPlanRefusesBlockCopiesAcrossKeys(t *testing.T) {
+	for name, tc := range map[string]struct {
+		srcProps map[string]string
+		src      *csi.VolumeContentSource
+		hint     string
+	}{
+		"plain image into a tenant key": {srcProps: map[string]string{}, src: volumeSource("pvc-src"), hint: "clone-strategy: copy"},
+		"another tenant's volume":       {srcProps: tenantKeyProps("tenant-b", "ready", "u-1"), src: volumeSource("pvc-src"), hint: "clone-strategy: copy"},
+		"another tenant's snapshot":     {srcProps: tenantKeyProps("tenant-b", "ready", "u-1"), src: snapshotSource("snap-1"), hint: "restore the snapshot into a class with the same key first"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newTestEnv(t, []runtime.Object{tenantKeySC(nil), pvc("tenant-a", "copy", tenantKeyClass)})
+			e.backend.props["pvc-src"] = tc.srcProps
+			e.backend.snaps["snap-1"] = &volume.Snapshot{SnapshotId: volume.SnapshotId{SourceName: "pvc-src"}}
 
-	plan, err := e.d.planEncryption(context.Background(), createReq("cozy-public", "tmp-pvc-abc", volumeSource("pvc-golden")), params(t, "encryption", "tenant-key"), "", false)
+			_, err := e.d.planEncryption(context.Background(), createReq("tenant-a", "copy", tc.src), params(t, "encryption", "tenant-key"), "", false)
+			wantCode(t, err, codes.InvalidArgument)
+
+			if !strings.Contains(err.Error(), tc.hint) {
+				t.Fatalf("err = %v, want a hint containing %q", err, tc.hint)
+			}
+		})
+	}
+}
+
+// A CDI host-assisted copy creates its claim empty, in the source namespace,
+// with the target's class: the volume is new and belongs to the target.
+func TestPlanHostAssistedCopyClaim(t *testing.T) {
+	tmp, target, vcs := cdiClone()
+	tmp.Annotations["k8s.io/CloneRequest"] = "cozy-public/golden"
+	e := newTestEnv(t, []runtime.Object{tenantKeySC(nil), tmp, target}, vcs)
+
+	plan, err := e.d.planEncryption(context.Background(), createReq("cozy-public", "tmp-pvc-abc", nil), params(t, "encryption", "tenant-key"), "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if plan.owner != "tenant-a" || plan.props[PropEncryptionPhase] != string(luks.PhaseEncryptPending) {
+	if plan.owner != "tenant-a" || plan.props[PropEncryptionPhase] != string(luks.PhaseNew) {
 		t.Fatalf("plan = %+v", plan)
 	}
 
 	if plan.volumeContext()[VolumeContextSecretNamespace] != "tenant-a" {
 		t.Fatal("the PV must name the tenant's Secret, not cozy-public's")
+	}
+}
+
+func TestResolverFollowsCDICloneOutOfATenantNamespace(t *testing.T) {
+	tmp, target, vcs := cdiClone()
+	tmp.Namespace = "tenant-b"
+	target.Annotations["cdi.kubevirt.io/dataSourceNamespace"] = "tenant-b"
+	vcs.SetNamespace("tenant-b")
+
+	e := newTestEnv(t, []runtime.Object{tenantKeySC(nil), tmp, target}, vcs)
+
+	res, err := e.d.encryption.resolver.resolve(context.Background(), "tenant-b", tmp.Name)
+	if err != nil || res.Namespace != "tenant-a" || res.Kind != resolvedCDIClone {
+		t.Fatalf("resolution = %+v, %v", res, err)
 	}
 }
 
@@ -418,6 +449,10 @@ func TestResolverRefusesCDIMismatches(t *testing.T) {
 		"missing clone source": func(_, _ *corev1.PersistentVolumeClaim, _ *unstructured.Unstructured) bool {
 			return false
 		},
+		"copy from another namespace": func(tmp, _ *corev1.PersistentVolumeClaim, _ *unstructured.Unstructured) bool {
+			tmp.Annotations["k8s.io/CloneRequest"] = "tenant-b/disk"
+			return true
+		},
 		"not a CDI claim": func(tmp, _ *corev1.PersistentVolumeClaim, _ *unstructured.Unstructured) bool {
 			delete(tmp.Annotations, "cdi.kubevirt.io/storage.populator.kind")
 			return true
@@ -435,7 +470,7 @@ func TestResolverRefusesCDIMismatches(t *testing.T) {
 			e := newTestEnv(t, []runtime.Object{tenantKeySC(nil), tmp, target}, dyn...)
 			e.backend.props["pvc-golden"] = map[string]string{}
 
-			_, err := e.d.planEncryption(context.Background(), createReq("cozy-public", "tmp-pvc-abc", volumeSource("pvc-golden")), params(t, "encryption", "tenant-key"), "", false)
+			_, err := e.d.planEncryption(context.Background(), createReq("cozy-public", "tmp-pvc-abc", nil), params(t, "encryption", "tenant-key"), "", false)
 			wantCode(t, err, codes.FailedPrecondition)
 		})
 	}
@@ -762,7 +797,7 @@ func TestExpandTenantKey(t *testing.T) {
 	_, err = e.d.expandTenantKey(context.Background(), id, 1<<30)
 	wantCode(t, err, codes.Unavailable)
 
-	e.host.Devs[testDevice].Size = 1<<30 + luks.EncryptReserveBytes
+	e.host.Devs[testDevice].Size = 1<<30 + luks.ReserveBytes
 
 	encrypted, err = e.d.expandTenantKey(context.Background(), id, 1<<30)
 	if err != nil || !encrypted || e.host.Count("resize") != 1 {

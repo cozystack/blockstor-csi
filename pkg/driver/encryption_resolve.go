@@ -25,6 +25,8 @@ const (
 	// pkg/controller/common/util.go: AnnPopulatorKind, AnnEventSource.
 	cdiAnnPopulatorKind = "cdi.kubevirt.io/storage.populator.kind"
 	cdiAnnEventSource   = "cdi.kubevirt.io/events.source"
+	// AnnCloneRequest: set on the claim of a host-assisted copy.
+	cdiAnnCloneRequest = "k8s.io/CloneRequest"
 	// pkg/controller/populators/clone-populator.go: LabelOwnedByUID, AnnDataSourceNamespace.
 	cdiLabelOwnedByUID        = "cdi.kubevirt.io/OwnedByUID"
 	cdiAnnDataSourceNamespace = "cdi.kubevirt.io/dataSourceNamespace"
@@ -64,9 +66,10 @@ type resolution struct {
 // accounts for.
 var errUnresolved = errors.New("cannot resolve the namespace that owns this volume")
 
-// namespaceResolver finds the tenant a volume belongs to when a platform
-// controller creates its claim in a platform namespace and rebinds the volume
-// to the tenant's claim afterwards (design §11).
+// namespaceResolver finds the tenant a volume belongs to when a controller
+// creates its claim in another namespace and rebinds the volume to the
+// tenant's claim afterwards (design §11): CDI clones, whose claim lives in
+// the source namespace, and Velero data movers in a platform namespace.
 type namespaceResolver struct {
 	kube     kubernetes.Interface
 	dyn      dynamic.Interface
@@ -90,17 +93,21 @@ func unresolved(format string, args ...any) error {
 }
 
 func (r *namespaceResolver) resolve(ctx context.Context, namespace, name string) (resolution, error) {
-	if !r.platform[namespace] {
-		return resolution{Namespace: namespace, Kind: resolvedOwn}, nil
-	}
-
 	pvc, err := r.kube.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		return resolution{}, fmt.Errorf("failed to read PVC %s/%s: %w", namespace, name, err)
 	}
 
+	// CDI creates the claim of a cross-namespace clone in the source
+	// namespace, which may be a tenant's: the volume belongs to the target.
 	if pvc.Annotations[cdiAnnPopulatorKind] == cdiVolumeCloneSource {
-		return r.resolveCDIClone(ctx, pvc)
+		if targetNS, _, _ := strings.Cut(pvc.Annotations[cdiAnnEventSource], "/"); r.platform[namespace] || targetNS != namespace {
+			return r.resolveCDIClone(ctx, pvc)
+		}
+	}
+
+	if !r.platform[namespace] {
+		return resolution{Namespace: namespace, Kind: resolvedOwn}, nil
 	}
 
 	if owner := metav1.GetControllerOf(pvc); owner != nil && owner.APIVersion == veleroAPIVersion {
@@ -125,7 +132,14 @@ func (r *namespaceResolver) resolveCDIClone(ctx context.Context, tmp *corev1.Per
 		return resolution{}, unresolved("CDI claim %s/%s has no valid %s", tmp.Namespace, tmp.Name, cdiAnnEventSource)
 	}
 
-	if r.platform[targetNS] {
+	// A host-assisted copy also names its source; it lives where the claim does.
+	if src, ok := tmp.Annotations[cdiAnnCloneRequest]; ok {
+		if srcNS, _, _ := strings.Cut(src, "/"); srcNS != tmp.Namespace {
+			return resolution{}, unresolved("CDI claim %s/%s copies from namespace %q, not its own", tmp.Namespace, tmp.Name, srcNS)
+		}
+	}
+
+	if r.platform[targetNS] && r.platform[tmp.Namespace] {
 		// A clone between platform namespaces stays where it is.
 		return resolution{Namespace: tmp.Namespace, Kind: resolvedOwn}, nil
 	}
