@@ -412,6 +412,7 @@ func TestResolverFollowsCDICloneOutOfATenantNamespace(t *testing.T) {
 	tmp, target, vcs := cdiClone()
 	tmp.Namespace = "tenant-b"
 	target.Annotations["cdi.kubevirt.io/dataSourceNamespace"] = "tenant-b"
+
 	vcs.SetNamespace("tenant-b")
 
 	e := newTestEnv(t, []runtime.Object{tenantKeySC(nil), tmp, target}, vcs)
