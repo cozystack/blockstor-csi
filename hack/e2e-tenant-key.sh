@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end check of tenant-key volumes on a real cluster that runs this
-# driver (and, for the golden-image and Velero paths, the patched
-# external-provisioner). It plays the part of cozystack-api by writing the
-# key Secrets itself.
+# driver with the patched external-provisioner (the resolved-namespace
+# flags). It plays the part of cozystack-api by writing the key Secrets
+# itself. The CDI copies run only where CDI is installed.
 #
 # Usage:
 #   KUBE_CONTEXT=my-cluster hack/e2e-tenant-key.sh          # run
@@ -142,7 +142,9 @@ log "classes and namespaces"
 k apply -f - <<EOF
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
-metadata: {name: $SC}
+metadata:
+  name: $SC
+  annotations: {cdi.kubevirt.io/clone-strategy: copy}
 provisioner: linstor.csi.linbit.com
 parameters:
   linstor.csi.linbit.com/storagePool: "$STORAGE_POOL"
@@ -216,6 +218,52 @@ pvc "$NS_A" copy "$SC" Block block
 pod "$NS_A" copy copy Block "dd if=/dev/xvda bs=1M count=4 2>/dev/null | grep -q $MARKER && touch /tmp/ok"
 ready "$NS_A" copy
 k -n "$NS_A" exec copy -- test -f /tmp/ok || fail "the clone does not open with the tenant's key"
+
+log "a block clone of a plain volume into the tenant-key class is refused"
+pvc "$NS_A" golden "$SC_PLAIN" Block
+pod "$NS_A" golden golden Block "yes $MARKER | head -c 4194304 | dd of=/dev/xvda bs=1M conv=fsync"
+ready "$NS_A" golden
+k -n "$NS_A" delete pod golden --wait=true
+pvc "$NS_A" golden-block "$SC" Block golden
+sleep 20
+[ "$(k -n "$NS_A" get pvc golden-block -o jsonpath='{.status.phase}')" = Pending ] || fail "a plain volume was block-cloned into the tenant-key class"
+
+if k get crd datavolumes.cdi.kubevirt.io >/dev/null 2>&1; then
+  # dv NAMESPACE NAME SOURCE_NAMESPACE SOURCE_PVC
+  dv() {
+    k apply -f - <<EOF
+apiVersion: cdi.kubevirt.io/v1beta1
+kind: DataVolume
+metadata: {name: $2, namespace: $1}
+spec:
+  source: {pvc: {namespace: $3, name: $4}}
+  storage:
+    storageClassName: $SC
+    volumeMode: Block
+    accessModes: [ReadWriteOnce]
+    resources: {requests: {storage: 1Gi}}
+EOF
+    k -n "$1" wait "datavolume/$2" --for=jsonpath='{.status.phase}'=Succeeded --timeout="$TIMEOUT"
+  }
+
+  log "a CDI copy of a plain volume is written through the tenant key"
+  dv "$NS_A" from-golden "$NS_A" golden
+  pod "$NS_A" from-golden from-golden Block "dd if=/dev/xvda bs=1M count=4 2>/dev/null | grep -q $MARKER && touch /tmp/ok"
+  ready "$NS_A" from-golden
+  k -n "$NS_A" exec from-golden -- test -f /tmp/ok || fail "the copy does not hold the plain source's data"
+  raw=$(node_exec "$NS_A" from-golden "dd if=\$($backing_device) bs=1M count=64 iflag=direct 2>/dev/null | grep -c $MARKER || true")
+  [ "$raw" -eq 0 ] || fail "plaintext found on the DRBD device of the copy ($raw lines)"
+
+  log "a CDI copy into another tenant lands under that tenant's key"
+  dv "$NS_B" from-a "$NS_A" block
+  pod "$NS_B" from-a from-a Block "dd if=/dev/xvda bs=1M count=4 2>/dev/null | grep -q $MARKER && touch /tmp/ok"
+  ready "$NS_B" from-a
+  k -n "$NS_B" exec from-a -- test -f /tmp/ok || fail "the cross-tenant copy does not hold the data"
+  secret_ns=$(k get pv "$(k -n "$NS_B" get pvc from-a -o jsonpath='{.spec.volumeName}')" -o jsonpath='{.spec.csi.nodeStageSecretRef.namespace}')
+  [ "$secret_ns" = "$NS_B" ] || fail "the copy's PV names the Secret of $secret_ns, not $NS_B"
+else
+  log "CDI is not installed, skipping the copies"
+fi
 
 log "deleting the key locks the volumes once they close"
 k -n "$NS_A" delete secret default.encryption-key
