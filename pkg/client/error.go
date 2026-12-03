@@ -1,6 +1,9 @@
 package client
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
 
 type DeleteInProgressError struct {
 	Kind      string
@@ -23,3 +26,7 @@ type ResourceGroupConflictError struct {
 func (e *ResourceGroupConflictError) Error() string {
 	return fmt.Sprintf("resource definition %q already belongs to resource group %q, but %q was requested", e.Resource, e.Existing, e.Wanted)
 }
+
+// ErrCloneFailed is a clone the storage gave up on. The target it left
+// behind has to be deleted before the clone can be tried again.
+var ErrCloneFailed = errors.New("clone failed")
