@@ -1789,8 +1789,10 @@ func (d *Driver) Serve(ctx context.Context, listener net.Listener) error {
 	d.log.Debug("Preparing to start server")
 
 	// type UnaryServerInterceptor func(ctx context.Context, req interface{}, info *UnaryServerInfo, handler UnaryHandler) (resp interface{}, err error)
-	errHandler := func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
-		resp, err := handler(ctx, req)
+	errHandler := func(ctx context.Context, rawReq interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+		resp, err := handler(ctx, rawReq)
+		// Requests carry key Secrets (node-stage, copy keys); they are logged without them.
+		req := redactSecrets(rawReq)
 
 		if err == nil {
 			d.log.WithFields(logrus.Fields{
