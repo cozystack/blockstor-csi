@@ -1,6 +1,7 @@
 # external-provisioner with the patch blockstor-csi needs for tenant-key
-# volumes that CDI or Velero create in a platform namespace: the driver
-# resolves the tenant namespace and the PV's Secret references follow it.
+# volumes whose claim CDI or Velero creates in another namespace than the
+# one that ends up with the volume: the driver resolves that namespace and
+# the PV's Secret references follow it.
 # See patches/ and ../docs/tenant-key-encryption.md.
 FROM --platform=$BUILDPLATFORM golang:1.26 AS builder
 
