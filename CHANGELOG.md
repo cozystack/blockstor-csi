@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- RWX block volumes on a shared thin storage pool, which is active on one node at a
+  time, are attached to a second node only for a KubeVirt live migration. Only shared
+  thick LVM and remote SPDK pools leave concurrent access to the users.
+
 ## [1.13.2] - 2026-10-27
 
 ### Fixed
