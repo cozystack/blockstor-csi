@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The Cozystack Authors.
+
+package driver
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strconv"
+
+	"github.com/LINBIT/golinstor/devicelayerkind"
+	"github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/piraeusdatastore/linstor-csi/pkg/luks"
+	"github.com/piraeusdatastore/linstor-csi/pkg/volume"
+)
+
+// encryptionPlan is what CreateVolume decided for an encrypted volume.
+type encryptionPlan struct {
+	mode         string
+	owner        string
+	reserveBytes int64
+	props        map[string]string
+}
+
+func (p *encryptionPlan) volumeContext() map[string]string {
+	m := map[string]string{}
+	if p.mode != "" {
+		m[VolumeContextEncryption] = p.mode
+	}
+
+	if p.mode == volume.EncryptionTenantKey {
+		m[VolumeContextSecretNamespace] = p.owner
+	}
+
+	return m
+}
+
+func orUnset(s string) string {
+	if s == "" {
+		return propUnset
+	}
+
+	return s
+}
+
+func fromProp(s string) string {
+	if s == propUnset {
+		return ""
+	}
+
+	return s
+}
+
+// sourceEncryption returns the encryption properties of the volume a request
+// copies from, nil when it copies from nothing. A snapshot is judged by the
+// properties its source had when it was cut, so it keeps its key after the
+// source volume is gone; a backend that records none falls back to the live
+// source.
+func (d *Driver) sourceEncryption(ctx context.Context, req *csi.CreateVolumeRequest, targetMode string) (map[string]string, bool, error) {
+	src := req.GetVolumeContentSource()
+	if src == nil {
+		return nil, false, nil
+	}
+
+	var (
+		rdName   string
+		recorded map[string]string
+	)
+
+	switch {
+	case src.GetSnapshot() != nil:
+		snaps, err := d.encryption.backend.FindSnapsByID(ctx, src.GetSnapshot().GetSnapshotId())
+		if err != nil {
+			return nil, false, status.Errorf(codes.Internal, "CreateVolume failed for %s: %v", req.GetName(), err)
+		}
+
+		if len(snaps) != 1 {
+			// createNewVolume reports a missing or ambiguous snapshot.
+			return nil, false, nil
+		}
+
+		// A backend that records nothing about the source leaves the
+		// decision to the live source volume.
+		if _, ok := snaps[0].ResourceDefinitionProps[PropEncryptionMode]; ok {
+			return snaps[0].ResourceDefinitionProps, true, nil
+		}
+
+		rdName = snaps[0].SourceName
+		recorded = snaps[0].ResourceDefinitionProps
+	case src.GetVolume() != nil:
+		id, err := volume.ParseVolumeId(src.GetVolume().GetVolumeId())
+		if err != nil {
+			return nil, false, nil
+		}
+
+		rdName = id.ResourceName
+	default:
+		return nil, false, nil
+	}
+
+	props, err := d.encryption.backend.ResourceDefinitionProps(ctx, rdName)
+	if err != nil {
+		if recorded != nil {
+			// The snapshot recorded its source without any encryption.
+			return recorded, true, nil
+		}
+
+		if targetMode == "" {
+			// A plain copy of something we cannot inspect behaves as before.
+			return nil, true, nil
+		}
+
+		return nil, true, status.Errorf(codes.FailedPrecondition, "CreateVolume failed for %s: cannot tell whether source %s is encrypted: %v", req.GetName(), rdName, err)
+	}
+
+	return props, true, nil
+}
+
+// keyBoundary refuses a copy whose source and target are not under the same
+// key. A block clone carries the source's LUKS header, so such a copy would
+// either be unreadable or hold plaintext where ciphertext is expected. A copy
+// made by a pod reads through the source's mapper and writes through the
+// target's instead.
+func keyBoundary(req *csi.CreateVolumeRequest, format string, args ...any) error {
+	const podCopy = "a pod-based copy, such as CDI's copy clone (StorageClass annotation cdi.kubevirt.io/clone-strategy: copy) or a volume populator"
+
+	hint := "copy it with " + podCopy + ", which writes the data through the target's own key"
+	if req.GetVolumeContentSource().GetSnapshot() != nil {
+		hint = "restore the snapshot into a class with the same key first, then copy that volume with " + podCopy
+	}
+
+	return status.Errorf(codes.InvalidArgument, "CreateVolume failed for %s: %s; a block clone or restore cannot cross keys: %s", req.GetName(), fmt.Sprintf(format, args...), hint)
+}
+
+// planEncryption validates a request against the class and its content
+// source and decides the volume's initial encryption state. It returns nil
+// for a plain volume.
+//
+// A volume is created empty, or as a block clone or restore under the same
+// key as its source. Copies across a key boundary (plain into a tenant key,
+// one tenant's key into another's, a tenant key into plain) are refused here:
+// they belong to CDI's host-assisted copy, which reaches the driver as an
+// empty CreateVolume.
+func (d *Driver) planEncryption(ctx context.Context, req *csi.CreateVolumeRequest, params *volume.Parameters, fsType string, nfsExport bool) (*encryptionPlan, error) {
+	mode := params.EncryptionMode
+
+	if d.encryption == nil {
+		if mode != "" {
+			return nil, status.Errorf(codes.FailedPrecondition, "CreateVolume failed for %s: encryption %q is not enabled in this driver", req.GetName(), mode)
+		}
+
+		return nil, nil
+	}
+
+	srcProps, hasSource, err := d.sourceEncryption(ctx, req, mode)
+	if err != nil {
+		return nil, err
+	}
+
+	srcMode := srcProps[PropEncryptionMode]
+	srcOwner := srcProps[PropEncryptionOwner]
+
+	if mode == "" {
+		if srcMode != "" {
+			return nil, keyBoundary(req, "the source is a %s volume of namespace %q and the target class is plain", srcMode, srcOwner)
+		}
+
+		return nil, nil
+	}
+
+	if slices.Contains(params.LayerList, devicelayerkind.Luks) {
+		return nil, status.Errorf(codes.InvalidArgument, "CreateVolume failed for %s: encryption %q opens LUKS above DRBD; remove luks from the layer list", req.GetName(), mode)
+	}
+
+	if nfsExport {
+		return nil, status.Errorf(codes.InvalidArgument, "CreateVolume failed for %s: encryption %q does not support ReadWriteMany filesystem volumes", req.GetName(), mode)
+	}
+
+	if mode == volume.EncryptionRawCiphertext && fsType != "" {
+		return nil, status.Errorf(codes.InvalidArgument, "CreateVolume failed for %s: %q volumes hold ciphertext and are block volumes only", req.GetName(), mode)
+	}
+
+	pvcNamespace := req.GetParameters()[ParameterCsiPvcNamespace]
+	pvcName := req.GetParameters()[ParameterCsiPvcName]
+
+	if pvcNamespace == "" || pvcName == "" {
+		return nil, status.Errorf(codes.FailedPrecondition, "CreateVolume failed for %s: encryption %q needs the PVC namespace; run external-provisioner with --extra-create-metadata", req.GetName(), mode)
+	}
+
+	if d.encryption.kube == nil || d.encryption.resolver == nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "CreateVolume failed for %s: encryption %q needs the driver to run in Kubernetes", req.GetName(), mode)
+	}
+
+	if mode == volume.EncryptionTenantKey {
+		if err := d.checkTenantKeyClass(ctx, pvcNamespace, pvcName); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "CreateVolume failed for %s: %v", req.GetName(), err)
+		}
+	}
+
+	res, err := d.encryption.resolver.resolve(ctx, pvcNamespace, pvcName)
+	if err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "CreateVolume failed for %s: %v", req.GetName(), err)
+	}
+
+	plan := &encryptionPlan{
+		mode:  mode,
+		owner: res.Namespace,
+		props: map[string]string{
+			PropEncryptionMode:        mode,
+			PropEncryptionOwner:       res.Namespace,
+			PropEncryptionPhase:       propUnset,
+			PropEncryptionUUID:        propUnset,
+			PropEncryptionKeyVersions: propUnset,
+			PropEncryptionMkfsParams:  orUnset(params.FSOpts),
+		},
+	}
+
+	if mode == volume.EncryptionTenantKey {
+		plan.reserveBytes = luks.ReserveBytes
+		plan.props[PropEncryptionReserveBytes] = strconv.FormatInt(plan.reserveBytes, 10)
+	}
+
+	var phase luks.Phase
+
+	switch {
+	case mode == volume.EncryptionRawCiphertext:
+		// Never opened, never formatted: a block copy of an encrypted volume
+		// under the same owner.
+		if srcMode != "" && srcOwner != res.Namespace {
+			return nil, keyBoundary(req, "the source is under the key of namespace %q, the copy belongs to %q", srcOwner, res.Namespace)
+		}
+
+		if hasSource && srcMode == "" {
+			return nil, keyBoundary(req, "the source is a plain volume and the target class holds ciphertext of namespace %q", res.Namespace)
+		}
+
+		// It keeps the header it carries, so putting it back restores the
+		// original's identity.
+		plan.props[PropEncryptionUUID] = orUnset(fromProp(srcProps[PropEncryptionUUID]))
+		plan.props[PropEncryptionKeyVersions] = orUnset(fromProp(srcProps[PropEncryptionKeyVersions]))
+	case srcMode != "" && srcOwner != res.Namespace:
+		return nil, keyBoundary(req, "the source is under the key of namespace %q, the new volume belongs to %q", srcOwner, res.Namespace)
+	case srcMode == volume.EncryptionTenantKey, srcMode == volume.EncryptionRawCiphertext:
+		// The copy carries the source's header: same key, same state. A
+		// ciphertext copy put back carries the original's.
+		phase = luks.Phase(fromProp(srcProps[PropEncryptionPhase]))
+		if phase == luks.PhaseNone || srcMode == volume.EncryptionRawCiphertext {
+			phase = luks.PhaseReady
+		}
+
+		plan.props[PropEncryptionUUID] = orUnset(fromProp(srcProps[PropEncryptionUUID]))
+		plan.props[PropEncryptionKeyVersions] = orUnset(fromProp(srcProps[PropEncryptionKeyVersions]))
+	case hasSource:
+		return nil, keyBoundary(req, "the source is a plain volume and the target class encrypts with the key of namespace %q", res.Namespace)
+	case res.Kind == resolvedVeleroDownload:
+		// Velero writes the backed-up ciphertext, header included, into the
+		// raw device before the volume reaches the tenant.
+		phase = luks.PhaseRawRestore
+	default:
+		phase = luks.PhaseNew
+	}
+
+	plan.props[PropEncryptionPhase] = orUnset(string(phase))
+
+	return plan, nil
+}
+
+// checkTenantKeyClass refuses a class whose node-stage Secret does not come
+// from the claim's own namespace: such a class would put every tenant on it
+// under one key.
+func (d *Driver) checkTenantKeyClass(ctx context.Context, namespace, name string) error {
+	pvc, err := d.encryption.kube.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("failed to read PVC %s/%s: %w", namespace, name, err)
+	}
+
+	if pvc.Spec.StorageClassName == nil || *pvc.Spec.StorageClassName == "" {
+		return fmt.Errorf("PVC %s/%s names no storage class", namespace, name)
+	}
+
+	sc, err := d.encryption.kube.StorageV1().StorageClasses().Get(ctx, *pvc.Spec.StorageClassName, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("failed to read storage class %s: %w", *pvc.Spec.StorageClassName, err)
+	}
+
+	if sc.Parameters[scNodeStageSecretName] == "" {
+		return fmt.Errorf("storage class %s sets encryption %q but no %s", sc.Name, volume.EncryptionTenantKey, scNodeStageSecretName)
+	}
+
+	if sc.Parameters[scNodeStageSecretNamespace] != scPVCNamespaceTemplate {
+		return fmt.Errorf("storage class %s must set %s to %q, so that each volume uses the key of its own namespace", sc.Name, scNodeStageSecretNamespace, scPVCNamespaceTemplate)
+	}
+
+	for _, key := range scNodeSecretNamespaces {
+		if v, ok := sc.Parameters[key]; ok && v != scPVCNamespaceTemplate {
+			return fmt.Errorf("storage class %s must set %s to %q", sc.Name, key, scPVCNamespaceTemplate)
+		}
+	}
+
+	return nil
+}
+
+// withEncryption reports the payload size of an encrypted volume and adds its
+// encryption to the volume context.
+func withEncryption(resp *csi.CreateVolumeResponse, plan *encryptionPlan) *csi.CreateVolumeResponse {
+	if plan == nil || resp.GetVolume() == nil {
+		return resp
+	}
+
+	resp.Volume.CapacityBytes -= plan.reserveBytes
+
+	if resp.Volume.VolumeContext == nil {
+		resp.Volume.VolumeContext = map[string]string{}
+	}
+
+	for k, v := range plan.volumeContext() {
+		resp.Volume.VolumeContext[k] = v
+	}
+
+	return resp
+}
+
+// reserveBytes is how much a volume was provisioned above its reported
+// capacity, so expansion keeps the same margin.
+func reserveBytes(props map[string]string) int64 {
+	n, err := strconv.ParseInt(props[PropEncryptionReserveBytes], 10, 64)
+	if err == nil && n > 0 {
+		return n
+	}
+
+	if props[PropEncryptionMode] == volume.EncryptionTenantKey {
+		return luks.ReserveBytes
+	}
+
+	return 0
+}

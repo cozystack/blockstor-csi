@@ -91,6 +91,9 @@ type Parameters struct {
 	Disklessonremaining bool
 	// Encrypt volumes if true.
 	Encryption bool
+	// EncryptionMode is set when the encryption parameter names a node-side
+	// mode instead of a boolean: EncryptionTenantKey or EncryptionRawCiphertext.
+	EncryptionMode string
 	// AllowRemoteVolumeAccess if true, volumes may be accessed over the network.
 	AllowRemoteVolumeAccess RemoteAccessPolicy
 	// LayerList is a list that corresponds to the `linstor resource create`
@@ -128,6 +131,15 @@ type Parameters struct {
 }
 
 const DefaultDisklessStoragePoolName = "DfltDisklessStorPool"
+
+const (
+	// EncryptionTenantKey opens LUKS above DRBD in the node plugin, with the key
+	// kubelet delivers as the node-stage Secret.
+	EncryptionTenantKey = "tenant-key"
+	// EncryptionRawCiphertext stages a copy of a tenant-key volume without
+	// opening LUKS, for backups that keep the ciphertext.
+	EncryptionRawCiphertext = "raw-ciphertext"
+)
 
 // DefaultRemoteAccessPolicy is the access policy used by default when none is specified.
 var DefaultRemoteAccessPolicy = RemoteAccessPolicyAnywhere
@@ -232,12 +244,17 @@ func NewParameters(params map[string]string, topologyPrefix string) (Parameters,
 		case donotplacewithregex:
 			p.DoNotPlaceWithRegex = v
 		case encryption:
-			e, err := strconv.ParseBool(v)
-			if err != nil {
-				return p, err
-			}
+			switch v {
+			case EncryptionTenantKey, EncryptionRawCiphertext:
+				p.EncryptionMode = v
+			default:
+				e, err := strconv.ParseBool(v)
+				if err != nil {
+					return p, fmt.Errorf("invalid encryption %q: want a boolean, %q or %q", v, EncryptionTenantKey, EncryptionRawCiphertext)
+				}
 
-			p.Encryption = e
+				p.Encryption = e
+			}
 		case disklessonremaining:
 			d, err := strconv.ParseBool(v)
 			if err != nil {

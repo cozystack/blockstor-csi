@@ -411,6 +411,9 @@ func (s *Linstor) CompatibleVolumeId(name, pvcNamespace, pvcName string) string 
 	return fmt.Sprintf("vol-%s", uuidv5.String())
 }
 
+// cloneStatusInterval is how often Clone polls the clone status.
+var cloneStatusInterval = 5 * time.Second
+
 // Create creates the resource definition, volume definition, and assigns the
 // resulting resource to LINSTOR nodes.
 func (s *Linstor) Create(ctx context.Context, vol *volume.Info, params *volume.Parameters, topologies *csi.TopologyRequirement) error {
@@ -504,9 +507,19 @@ func (s *Linstor) Clone(ctx context.Context, vol, src *volume.Info, params *volu
 	}
 
 	for status.Status != clonestatus.Complete {
+		// A failed clone never completes: waiting for it would hang the
+		// request until its deadline, and every retry after it.
+		if status.Status == clonestatus.Failed {
+			return fmt.Errorf("%w: cloning %s into %s failed", ErrCloneFailed, src.ResourceName, vol.ResourceName)
+		}
+
 		logger.Debug("clone in progress, wait 5 seconds")
 
-		time.Sleep(5 * time.Second)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(cloneStatusInterval):
+		}
 
 		status, err = s.client.ResourceDefinitions.CloneStatus(ctx, src.ResourceName, vol.ResourceName)
 		if err != nil {
@@ -2709,11 +2722,12 @@ func linstorSnapshotToCSISnapshots(lsnap *lapi.Snapshot) ([]*volume.Snapshot, er
 				VolumeNumber: int(vd.VolumeNumber),
 				SnapshotName: lsnap.Name,
 			},
-			CreationTime:           creationTimeMicroSecs.Time,
-			SizeBytes:              snapSizeBytes,
-			Failed:                 failed,
-			ReadyToUse:             ready,
-			PartOfConsistencyGroup: partOfConsistencyGroup,
+			CreationTime:            creationTimeMicroSecs.Time,
+			SizeBytes:               snapSizeBytes,
+			Failed:                  failed,
+			ReadyToUse:              ready,
+			PartOfConsistencyGroup:  partOfConsistencyGroup,
+			ResourceDefinitionProps: lsnap.ResourceDefinitionProps,
 		})
 	}
 

@@ -1,0 +1,21 @@
+# What the CSI controller pod needs for tenant-key volumes, on top of
+# linstor-csi's own rules. No Secret access: only kubelet reads key Secrets,
+# on the node where the volume is attached.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: blockstor-csi-tenant-key-controller
+rules:
+  # Class checks and the owner resolution of CDI and Velero claims.
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    verbs: ["get"]
+  - apiGroups: ["cdi.kubevirt.io"]
+    resources: ["volumeclonesources"]
+    verbs: ["get"]
+  - apiGroups: ["velero.io"]
+    resources: ["datauploads", "datadownloads"]
+    verbs: ["get"]
