@@ -435,8 +435,8 @@ func TestPlanKeyBoundary(t *testing.T) {
 
 			src := volumeSource("pvc-src")
 			if tc.recorded != nil {
-				e.backend.snaps["snap-1"] = &volume.Snapshot{SnapshotId: volume.SnapshotId{SourceName: "pvc-src"}, ResourceDefinitionProps: tc.recorded}
 				src = snapshotSource("snap-1")
+				e.backend.snaps["snap-1"] = &volume.Snapshot{SnapshotId: volume.SnapshotId{SourceName: "pvc-src"}, ResourceDefinitionProps: tc.recorded}
 			}
 
 			kv := []string{}
