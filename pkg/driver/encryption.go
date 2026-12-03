@@ -27,9 +27,12 @@ import (
 
 // Properties on the resource definition. They are opaque to the storage and
 // survive restarts of every component: the owning namespace for the clone
-// checks, and the LUKS state the node plugin keeps (luks.State).
+// checks, and the LUKS state the node plugin keeps (luks.State). The prefix
+// must not contain "encrypt", "secret" or "passphrase": blockstor's REST API
+// answers properties with those in their key as "<redacted>", so the node
+// plugin would read every volume as not provisioned with a tenant key.
 const (
-	encryptionPropPrefix      = lc.NamespcAuxiliary + "/encryption.cozystack.io/"
+	encryptionPropPrefix      = lc.NamespcAuxiliary + "/tenant-key.cozystack.io/"
 	PropEncryptionMode        = encryptionPropPrefix + "mode"
 	PropEncryptionOwner       = encryptionPropPrefix + "owner-namespace"
 	PropEncryptionPhase       = encryptionPropPrefix + "phase"

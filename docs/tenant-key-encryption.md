@@ -60,13 +60,13 @@ The plugin now advertises `STAGE_UNSTAGE_VOLUME`. Staging is a no-op for every v
 
 | Property | Meaning |
 |---|---|
-| `Aux/encryption.cozystack.io/mode` | `tenant-key` or `raw-ciphertext` |
-| `Aux/encryption.cozystack.io/owner-namespace` | namespace whose key the volume is under |
-| `Aux/encryption.cozystack.io/phase` | `new`, `formatting`, `formatted`, `ready`, `raw-restore` |
-| `Aux/encryption.cozystack.io/luks-uuid` | UUID of the header, once known |
-| `Aux/encryption.cozystack.io/key-versions` | comma-separated key IDs the header holds; `unknown` marks an incomplete list |
-| `Aux/encryption.cozystack.io/mkfs-params` | mkfs options from the class, applied on the mapper |
-| `Aux/encryption.cozystack.io/reserve-bytes` | space provisioned above the reported capacity; expansion keeps it |
+| `Aux/tenant-key.cozystack.io/mode` | `tenant-key` or `raw-ciphertext` |
+| `Aux/tenant-key.cozystack.io/owner-namespace` | namespace whose key the volume is under |
+| `Aux/tenant-key.cozystack.io/phase` | `new`, `formatting`, `formatted`, `ready`, `raw-restore` |
+| `Aux/tenant-key.cozystack.io/luks-uuid` | UUID of the header, once known |
+| `Aux/tenant-key.cozystack.io/key-versions` | comma-separated key IDs the header holds; `unknown` marks an incomplete list |
+| `Aux/tenant-key.cozystack.io/mkfs-params` | mkfs options from the class, applied on the mapper |
+| `Aux/tenant-key.cozystack.io/reserve-bytes` | space provisioned above the reported capacity; expansion keeps it |
 
 `-` stands for an empty value. These properties are how a controller counts the versions volumes still need (design §4 `Usage`): a retired version may be pruned once no volume of the namespace lists it and none lists `unknown`.
 
