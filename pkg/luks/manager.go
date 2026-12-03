@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 )
 
@@ -33,11 +32,6 @@ const (
 	PhaseFormatted Phase = "formatted"
 	// PhaseReady: in use. A missing header in this phase is an error.
 	PhaseReady Phase = "ready"
-	// PhaseEncryptPending: a plain copy (a clone of an unencrypted image) that
-	// the first stage encrypts in place.
-	PhaseEncryptPending Phase = "encrypt-pending"
-	// PhaseEncrypting: in-place encryption started on the device.
-	PhaseEncrypting Phase = "encrypting"
 	// PhaseRawRestore: a restore writes ciphertext, header included, into the
 	// raw device. Until a header appears the device is staged without LUKS.
 	PhaseRawRestore Phase = "raw-restore"
@@ -66,7 +60,7 @@ var (
 	ErrPrecondition = errors.New("failed precondition")
 	// ErrNoKey: no version in the Secret opens the header.
 	ErrNoKey = errors.New("no key version opens the volume")
-	// ErrInProgress: a long operation runs in the background; retry later.
+	// ErrInProgress: the volume is not ready yet; retry later.
 	ErrInProgress = errors.New("in progress")
 	// ErrNotExclusive: a header change is due, but another node holds the
 	// volume open.
@@ -84,7 +78,7 @@ type Request struct {
 	Keys   *Keyring
 	Store  StateStore
 	// Exclusive is true when no other node holds the device open. Format,
-	// keyslot rotation and in-place encryption run only then.
+	// keyslot rotation run only then.
 	Exclusive bool
 }
 
@@ -100,36 +94,16 @@ type Result struct {
 	Warnings []string
 }
 
-type job struct {
-	done chan struct{}
-	err  error
-}
-
 // Manager runs the state machine for the volumes of one node.
 type Manager struct {
 	C *Cryptsetup
 	// SameDevice reports whether two paths name the same block device.
 	SameDevice func(a, b string) (bool, error)
-
-	encryptSlots chan struct{}
-
-	mu   sync.Mutex
-	jobs map[string]*job
 }
 
-// NewManager returns a Manager that runs at most maxEncryptions in-place
-// encryptions at a time; the rest wait.
-func NewManager(c *Cryptsetup, maxEncryptions int) *Manager {
-	if maxEncryptions < 1 {
-		maxEncryptions = 1
-	}
-
-	return &Manager{
-		C:            c,
-		SameDevice:   SameBlockDevice,
-		encryptSlots: make(chan struct{}, maxEncryptions),
-		jobs:         make(map[string]*job),
-	}
+// NewManager returns a Manager running c.
+func NewManager(c *Cryptsetup) *Manager {
+	return &Manager{C: c, SameDevice: SameBlockDevice}
 }
 
 // MapperName is the device-mapper name for a volume ID.
@@ -214,8 +188,8 @@ func (m *Manager) checkMapper(st MapperStatus, name, device string) error {
 	return nil
 }
 
-// Open brings the volume to a staged mapping, formatting, rotating or
-// encrypting it in place as its recorded state demands.
+// Open brings the volume to a staged mapping, formatting or rotating it as
+// its recorded state demands.
 func (m *Manager) Open(ctx context.Context, req Request) (Result, error) {
 	st, err := req.Store.Load(ctx)
 	if err != nil {
@@ -233,10 +207,6 @@ func (m *Manager) Open(ctx context.Context, req Request) (Result, error) {
 		}
 
 		return Result{Path: MapperPath(req.Name), Encrypted: true, Phase: st.Phase}, nil
-	}
-
-	if st.Phase == PhaseEncryptPending || st.Phase == PhaseEncrypting {
-		return m.openEncrypting(ctx, req, st)
 	}
 
 	sig, err := m.C.Probe(ctx, req.Device)
@@ -320,15 +290,6 @@ func (m *Manager) openExisting(ctx context.Context, req Request, st State) (Resu
 
 	if st.UUID != "" && st.UUID != uuid {
 		return Result{}, precondition("LUKS header UUID %s on %s does not match the recorded %s", uuid, req.Device, st.UUID)
-	}
-
-	inProgress, err := m.C.ReencryptInProgress(ctx, req.Device)
-	if err != nil {
-		return Result{}, err
-	}
-
-	if inProgress {
-		return Result{}, precondition("the header on %s records an unfinished in-place encryption, but the volume is in state %q", req.Device, st.Phase)
 	}
 
 	ver, slot, err := m.findKey(ctx, req.Device, req.Keys)
@@ -438,123 +399,6 @@ func (m *Manager) rotate(ctx context.Context, req Request, opened Version, opene
 	}
 
 	return []string{cur.ID}, nil
-}
-
-func (m *Manager) openEncrypting(ctx context.Context, req Request, st State) (Result, error) {
-	m.mu.Lock()
-	if j := m.jobs[req.Name]; j != nil {
-		select {
-		case <-j.done:
-			delete(m.jobs, req.Name)
-			m.mu.Unlock()
-
-			if j.err != nil {
-				return Result{}, fmt.Errorf("in-place encryption of %s failed: %w", req.Device, j.err)
-			}
-
-			// The job recorded PhaseReady; open the header it wrote.
-			return m.Open(ctx, req)
-		default:
-			m.mu.Unlock()
-
-			return Result{}, fmt.Errorf("%w: encrypting %s in place", ErrInProgress, req.Device)
-		}
-	}
-	m.mu.Unlock()
-
-	sig, err := m.C.Probe(ctx, req.Device)
-	if err != nil {
-		return Result{}, fmt.Errorf("failed to probe %s: %w", req.Device, err)
-	}
-
-	resume := false
-
-	if sig == "crypto_LUKS" {
-		inProgress, err := m.C.ReencryptInProgress(ctx, req.Device)
-		if err != nil {
-			return Result{}, err
-		}
-
-		if !inProgress {
-			if st.Phase == PhaseEncrypting {
-				// Finished, but the plugin stopped before recording it.
-				st.Phase = PhaseReady
-				return m.openExisting(ctx, req, st)
-			}
-
-			return Result{}, precondition("the volume waits for in-place encryption but %s already carries a LUKS header", req.Device)
-		}
-
-		resume = true
-	} else if st.Phase == PhaseEncrypting {
-		return Result{}, precondition("in-place encryption of %s was started but the device has no LUKS header; refusing to start over on data that may have moved", req.Device)
-	}
-
-	if !req.Exclusive {
-		return Result{}, fmt.Errorf("%w: in-place encryption needs exclusive access", ErrNotExclusive)
-	}
-
-	key := req.Keys.Current()
-
-	if resume {
-		ver, _, err := m.findKey(ctx, req.Device, req.Keys)
-		if err != nil {
-			return Result{}, err
-		}
-
-		key = ver
-	}
-
-	j := &job{done: make(chan struct{})}
-
-	m.mu.Lock()
-	if m.jobs[req.Name] != nil {
-		m.mu.Unlock()
-		return Result{}, fmt.Errorf("%w: encrypting %s in place", ErrInProgress, req.Device)
-	}
-
-	m.jobs[req.Name] = j
-	m.mu.Unlock()
-
-	go func() {
-		defer close(j.done)
-
-		j.err = m.encrypt(req, key, resume)
-	}()
-
-	return Result{}, fmt.Errorf("%w: started encrypting %s in place", ErrInProgress, req.Device)
-}
-
-// encrypt runs detached from the request: kubelet's call returns long before
-// a full pass over the device ends.
-func (m *Manager) encrypt(req Request, key Version, resume bool) error {
-	ctx := context.Background()
-
-	m.encryptSlots <- struct{}{}
-	defer func() { <-m.encryptSlots }()
-
-	if resume {
-		if err := m.C.ResumeEncrypt(ctx, req.Device, key.Key()); err != nil {
-			return err
-		}
-	} else {
-		// Recorded only once this job holds a slot, right before cryptsetup
-		// writes anything: a restart while waiting leaves the volume pending.
-		if err := req.Store.Save(ctx, State{Phase: PhaseEncrypting}); err != nil {
-			return fmt.Errorf("failed to record that encryption started: %w", err)
-		}
-
-		if err := m.C.Encrypt(ctx, req.Device, key.Key()); err != nil {
-			return err
-		}
-	}
-
-	uuid, err := m.C.UUID(ctx, req.Device)
-	if err != nil {
-		return err
-	}
-
-	return req.Store.Save(ctx, State{Phase: PhaseReady, UUID: uuid, KeyVersions: []string{key.ID}})
 }
 
 // MarkReady records that the payload of a PhaseFormatted volume is complete.

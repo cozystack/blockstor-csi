@@ -19,11 +19,10 @@ import (
 
 // Dev is a block device as the fake binaries see it.
 type Dev struct {
-	Sig       string // blkid TYPE; "crypto_LUKS" once a header exists
-	UUID      string
-	Slots     map[int]string
-	Reencrypt bool // header records an unfinished encryption
-	Size      int64
+	Sig   string // blkid TYPE; "crypto_LUKS" once a header exists
+	UUID  string
+	Slots map[int]string
+	Size  int64
 }
 
 // Host implements luks.Executor with just enough of blkid, cryptsetup and
@@ -35,13 +34,6 @@ type Host struct {
 	Calls   []luks.Command
 	uuids   int
 
-	// EncryptGate, when set, blocks reencrypt --encrypt until it is closed;
-	// encryptRunning counts encryptions inside the gate.
-	EncryptGate    chan struct{}
-	encryptRunning int
-	EncryptMax     int
-	// FailEncrypt makes reencrypt --encrypt fail after writing the header.
-	FailEncrypt bool
 	// Handlers run other binaries, such as mkfs.ext4 or drbdsetup.
 	Handlers map[string]func(c luks.Command) luks.CommandResult
 }
@@ -122,10 +114,6 @@ func (d *Dev) freeSlot() int {
 
 // Run implements luks.Executor.
 func (f *Host) Run(ctx context.Context, c luks.Command) (luks.CommandResult, error) {
-	if c.Name == "cryptsetup" && len(c.Args) > 0 && c.Args[0] == "reencrypt" && slices.Contains(c.Args, "--encrypt") {
-		return f.encrypt(c)
-	}
-
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -186,7 +174,6 @@ func (f *Host) cryptsetup(c luks.Command) (luks.CommandResult, error) {
 		d.Sig = "crypto_LUKS"
 		d.UUID = f.newUUID()
 		d.Slots = map[int]string{0: key}
-		d.Reencrypt = false
 
 		return ok("")
 	case "open":
@@ -267,65 +254,9 @@ func (f *Host) cryptsetup(c luks.Command) (luks.CommandResult, error) {
 		delete(d.Slots, slot)
 
 		return ok("")
-	case "luksDump":
-		d := f.Devs[last]
-		if d == nil || d.Sig != "crypto_LUKS" {
-			return exit(1, "not a LUKS device")
-		}
-
-		if d.Reencrypt {
-			return ok(`{"config":{"requirements":{"mandatory":["online-reencrypt-v2"]}}}`)
-		}
-
-		return ok(`{"config":{}}`)
-	case "reencrypt":
-		d := f.Devs[last]
-		if !d.Reencrypt {
-			return exit(1, "no reencryption in progress")
-		}
-
-		if _, found := d.SlotFor(key); !found {
-			return exit(2, "No key available with this passphrase.")
-		}
-
-		d.Reencrypt = false
-
-		return ok("")
 	}
 
 	return exit(1, "unsupported cryptsetup action "+sub)
-}
-
-func (f *Host) encrypt(c luks.Command) (luks.CommandResult, error) {
-	f.mu.Lock()
-	f.Calls = append(f.Calls, c)
-	f.encryptRunning++
-	f.EncryptMax = max(f.EncryptMax, f.encryptRunning)
-	gate := f.EncryptGate
-	f.mu.Unlock()
-
-	if gate != nil {
-		<-gate
-	}
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	f.encryptRunning--
-
-	d := f.Devs[c.Args[len(c.Args)-1]]
-	d.Sig = "crypto_LUKS"
-	d.UUID = f.newUUID()
-	d.Slots = map[int]string{0: string(c.Stdin)}
-
-	if f.FailEncrypt {
-		d.Reencrypt = true
-		return exit(1, "interrupted")
-	}
-
-	d.Reencrypt = false
-
-	return ok("")
 }
 
 // MemStore is a luks.StateStore that keeps every saved state.

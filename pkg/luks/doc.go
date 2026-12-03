@@ -22,8 +22,8 @@
 //     The "formatting" state is recorded before luksFormat runs.
 //   - A volume whose state says it was formatted, but whose header is gone, is
 //     never formatted again.
-//   - Header changes (format, keyslot rotation, in-place encryption) run only
-//     when the caller reports exclusive access.
+//   - Header changes (format, keyslot rotation) run only when the caller
+//     reports exclusive access.
 //
 // The format guard follows the idea of cryptbridge-csi
 // (github.com/WebberHuang1118/cryptbridge-csi, Apache-2.0): format only an

@@ -7,7 +7,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -22,10 +21,10 @@ import (
 // depend on the cryptsetup version.
 const HeaderBytes = 16 << 20
 
-// EncryptReserveBytes is the space in-place encryption of a plain volume takes
-// from the end of the device (cryptsetup --reduce-device-size). Volumes are
-// provisioned this much larger than requested, which covers HeaderBytes too.
-const EncryptReserveBytes = 32 << 20
+// ReserveBytes is how much larger than requested a tenant-key volume is
+// provisioned: HeaderBytes plus headroom, so the payload is never smaller
+// than what was asked for whatever the rounding of the storage.
+const ReserveBytes = 32 << 20
 
 const (
 	metadataSize = "16k"
@@ -266,65 +265,6 @@ func (c *Cryptsetup) AddKey(ctx context.Context, dev string, existing, newKey []
 // still opens the volume.
 func (c *Cryptsetup) KillSlot(ctx context.Context, dev string, slot int) error {
 	_, err := c.run(ctx, Command{Name: "cryptsetup", Args: []string{"luksKillSlot", "--batch-mode", dev, strconv.Itoa(slot)}})
-
-	return err
-}
-
-type luksMetadata struct {
-	Config struct {
-		Requirements struct {
-			Mandatory []string `json:"mandatory"`
-		} `json:"requirements"`
-	} `json:"config"`
-}
-
-// ReencryptInProgress reports whether the header on dev records an
-// unfinished in-place encryption.
-func (c *Cryptsetup) ReencryptInProgress(ctx context.Context, dev string) (bool, error) {
-	res, err := c.run(ctx, Command{Name: "cryptsetup", Args: []string{"luksDump", "--dump-json-metadata", dev}})
-	if err != nil {
-		return false, err
-	}
-
-	var md luksMetadata
-	if err := json.Unmarshal(res.Stdout, &md); err != nil {
-		return false, fmt.Errorf("failed to parse LUKS2 metadata of %s: %w", dev, err)
-	}
-
-	for _, r := range md.Config.Requirements.Mandatory {
-		if strings.HasPrefix(r, "online-reencrypt") {
-			return true, nil
-		}
-	}
-
-	return false, nil
-}
-
-// Encrypt encrypts the plain content of dev in place. The last
-// EncryptReserveBytes of the device must be unused: the data moves up to make
-// room for the header.
-func (c *Cryptsetup) Encrypt(ctx context.Context, dev string, key []byte) error {
-	args := []string{
-		"reencrypt", "--encrypt", "--batch-mode", "--type", "luks2",
-		"--cipher", "aes-xts-plain64", "--key-size", "512",
-		"--reduce-device-size", strconv.Itoa(EncryptReserveBytes/(1<<20)) + "M",
-		"--key-file", "-",
-	}
-	args = append(args, c.pbkdfArgs()...)
-	args = append(args, dev)
-
-	_, err := c.run(ctx, Command{Name: "cryptsetup", Args: args, Stdin: key})
-
-	return err
-}
-
-// ResumeEncrypt continues an interrupted Encrypt.
-func (c *Cryptsetup) ResumeEncrypt(ctx context.Context, dev string, key []byte) error {
-	_, err := c.run(ctx, Command{
-		Name:  "cryptsetup",
-		Args:  []string{"reencrypt", "--resume-only", "--batch-mode", "--key-file", "-", dev},
-		Stdin: key,
-	})
 
 	return err
 }

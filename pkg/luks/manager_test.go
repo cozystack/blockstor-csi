@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/piraeusdatastore/linstor-csi/pkg/luks"
 	"github.com/piraeusdatastore/linstor-csi/pkg/luks/lukstest"
@@ -30,7 +29,7 @@ func newEnv(t *testing.T) *env {
 	t.Helper()
 
 	h := lukstest.NewHost()
-	m := luks.NewManager(&luks.Cryptsetup{Exec: h}, 1)
+	m := luks.NewManager(&luks.Cryptsetup{Exec: h})
 	m.SameDevice = func(a, b string) (bool, error) { return a == b, nil }
 
 	return &env{host: h, m: m, store: &lukstest.MemStore{}}
@@ -393,152 +392,6 @@ func TestRawRestore(t *testing.T) {
 
 	if !res.Encrypted || e.store.State.Phase != luks.PhaseReady || e.store.State.UUID != "u-src" {
 		t.Fatalf("result = %+v state = %+v", res, e.store.State)
-	}
-}
-
-func waitJob(t *testing.T, m *luks.Manager, name string) {
-	t.Helper()
-
-	done := luks.JobDone(m, name)
-	if done == nil {
-		t.Fatal("no job running")
-	}
-
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("job did not finish")
-	}
-}
-
-func TestEncryptInPlace(t *testing.T) {
-	e := newEnv(t)
-	e.host.AddDev(testDev, "ext4")
-	e.store.State = luks.State{Phase: luks.PhaseEncryptPending}
-
-	keys := secret(t, "passphrase", "p", "key-id", "k1")
-
-	_, err := e.m.Open(context.Background(), e.req(keys, true))
-	if !errors.Is(err, luks.ErrInProgress) {
-		t.Fatalf("err = %v", err)
-	}
-
-	waitJob(t, e.m, testName)
-
-	res, err := e.m.Open(context.Background(), e.req(keys, true))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if !res.Encrypted || res.Phase != luks.PhaseReady {
-		t.Fatalf("result = %+v", res)
-	}
-
-	if got := e.store.Phases(); got[0] != luks.PhaseEncrypting || e.store.State.UUID == "" {
-		t.Fatalf("phases = %v state = %+v", got, e.store.State)
-	}
-
-	if e.host.Count("luksFormat") != 0 {
-		t.Fatal("an image must be encrypted in place, not formatted")
-	}
-}
-
-func TestEncryptNeedsExclusiveAccess(t *testing.T) {
-	e := newEnv(t)
-	e.host.AddDev(testDev, "ext4")
-	e.store.State = luks.State{Phase: luks.PhaseEncryptPending}
-
-	_, err := e.m.Open(context.Background(), e.req(secret(t, "passphrase", "p"), false))
-	if !errors.Is(err, luks.ErrNotExclusive) {
-		t.Fatalf("err = %v", err)
-	}
-}
-
-func TestEncryptResumesAfterInterruption(t *testing.T) {
-	e := newEnv(t)
-	e.host.AddDev(testDev, "ext4")
-	e.host.FailEncrypt = true
-	e.store.State = luks.State{Phase: luks.PhaseEncryptPending}
-
-	keys := secret(t, "passphrase", "p", "key-id", "k1")
-
-	_, _ = e.m.Open(context.Background(), e.req(keys, true))
-	waitJob(t, e.m, testName)
-
-	_, err := e.m.Open(context.Background(), e.req(keys, true))
-	if err == nil || errors.Is(err, luks.ErrInProgress) {
-		t.Fatalf("the failure must be reported once: %v", err)
-	}
-
-	// Next attempt finds the header with an unfinished encryption and resumes.
-	_, err = e.m.Open(context.Background(), e.req(keys, true))
-	if !errors.Is(err, luks.ErrInProgress) {
-		t.Fatalf("err = %v", err)
-	}
-
-	waitJob(t, e.m, testName)
-
-	if _, err := e.m.Open(context.Background(), e.req(keys, true)); err != nil {
-		t.Fatal(err)
-	}
-
-	if !slices.Contains(e.host.Subcommands(), "reencrypt") || e.store.State.Phase != luks.PhaseReady {
-		t.Fatalf("calls = %v state = %+v", e.host.Subcommands(), e.store.State)
-	}
-}
-
-func TestEncryptStartedWithoutHeaderIsRefused(t *testing.T) {
-	e := newEnv(t)
-	e.host.AddDev(testDev, "ext4")
-	e.store.State = luks.State{Phase: luks.PhaseEncrypting}
-
-	_, err := e.m.Open(context.Background(), e.req(secret(t, "passphrase", "p"), true))
-	if !errors.Is(err, luks.ErrPrecondition) {
-		t.Fatalf("err = %v", err)
-	}
-}
-
-func TestEncryptOneAtATime(t *testing.T) {
-	e := newEnv(t)
-	gate := make(chan struct{})
-	e.host.EncryptGate = gate
-
-	keys := secret(t, "passphrase", "p")
-	stores := map[string]*lukstest.MemStore{}
-
-	for _, dev := range []string{"/dev/drbd1", "/dev/drbd2", "/dev/drbd3"} {
-		e.host.AddDev(dev, "ext4")
-		stores[dev] = &lukstest.MemStore{State: luks.State{Phase: luks.PhaseEncryptPending}}
-
-		_, err := e.m.Open(context.Background(), luks.Request{Name: "bcsi-" + dev[5:], Device: dev, Keys: keys, Store: stores[dev], Exclusive: true})
-		if !errors.Is(err, luks.ErrInProgress) {
-			t.Fatal(err)
-		}
-	}
-
-	time.Sleep(50 * time.Millisecond)
-
-	pending := 0
-
-	for _, s := range stores {
-		st, _ := s.Load(context.Background())
-		if st.Phase == luks.PhaseEncryptPending {
-			pending++
-		}
-	}
-
-	if pending != 2 {
-		t.Fatalf("%d volumes still pending, want 2: the ones waiting for a slot must not be marked encrypting", pending)
-	}
-
-	close(gate)
-
-	for _, dev := range []string{"/dev/drbd1", "/dev/drbd2", "/dev/drbd3"} {
-		waitJob(t, e.m, "bcsi-"+dev[5:])
-	}
-
-	if e.host.EncryptMax != 1 {
-		t.Fatalf("%d encryptions ran at once, want 1", e.host.EncryptMax)
 	}
 }
 
