@@ -57,14 +57,20 @@ func fromProp(s string) string {
 }
 
 // sourceEncryption returns the encryption properties of the volume a request
-// copies from, nil when it copies from nothing.
+// copies from, nil when it copies from nothing. A snapshot is judged by the
+// properties its source had when it was cut, so it keeps its key after the
+// source volume is gone; a backend that records none falls back to the live
+// source.
 func (d *Driver) sourceEncryption(ctx context.Context, req *csi.CreateVolumeRequest, targetMode string) (map[string]string, bool, error) {
 	src := req.GetVolumeContentSource()
 	if src == nil {
 		return nil, false, nil
 	}
 
-	var rdName string
+	var (
+		rdName   string
+		recorded map[string]string
+	)
 
 	switch {
 	case src.GetSnapshot() != nil:
@@ -78,7 +84,14 @@ func (d *Driver) sourceEncryption(ctx context.Context, req *csi.CreateVolumeRequ
 			return nil, false, nil
 		}
 
+		// A backend that records nothing about the source leaves the
+		// decision to the live source volume.
+		if _, ok := snaps[0].ResourceDefinitionProps[PropEncryptionMode]; ok {
+			return snaps[0].ResourceDefinitionProps, true, nil
+		}
+
 		rdName = snaps[0].SourceName
+		recorded = snaps[0].ResourceDefinitionProps
 	case src.GetVolume() != nil:
 		id, err := volume.ParseVolumeId(src.GetVolume().GetVolumeId())
 		if err != nil {
@@ -92,6 +105,11 @@ func (d *Driver) sourceEncryption(ctx context.Context, req *csi.CreateVolumeRequ
 
 	props, err := d.encryption.backend.ResourceDefinitionProps(ctx, rdName)
 	if err != nil {
+		if recorded != nil {
+			// The snapshot recorded its source without any encryption.
+			return recorded, true, nil
+		}
+
 		if targetMode == "" {
 			// A plain copy of something we cannot inspect behaves as before.
 			return nil, true, nil
@@ -105,12 +123,15 @@ func (d *Driver) sourceEncryption(ctx context.Context, req *csi.CreateVolumeRequ
 
 // keyBoundary refuses a copy whose source and target are not under the same
 // key. A block clone carries the source's LUKS header, so such a copy would
-// either be unreadable or hold plaintext where ciphertext is expected. CDI's
-// host-assisted copy moves the data through both mappers instead.
+// either be unreadable or hold plaintext where ciphertext is expected. A copy
+// made by a pod reads through the source's mapper and writes through the
+// target's instead.
 func keyBoundary(req *csi.CreateVolumeRequest, format string, args ...any) error {
-	hint := "clone it with CDI's copy strategy (StorageClass annotation cdi.kubevirt.io/clone-strategy: copy), which writes the data through the target's own key"
+	const podCopy = "a pod-based copy, such as CDI's copy clone (StorageClass annotation cdi.kubevirt.io/clone-strategy: copy) or a volume populator"
+
+	hint := "copy it with " + podCopy + ", which writes the data through the target's own key"
 	if req.GetVolumeContentSource().GetSnapshot() != nil {
-		hint = "restore the snapshot into a class with the same key first, then clone that volume with CDI's copy strategy (StorageClass annotation cdi.kubevirt.io/clone-strategy: copy)"
+		hint = "restore the snapshot into a class with the same key first, then copy that volume with " + podCopy
 	}
 
 	return status.Errorf(codes.InvalidArgument, "CreateVolume failed for %s: %s; a block clone or restore cannot cross keys: %s", req.GetName(), fmt.Sprintf(format, args...), hint)
@@ -208,10 +229,20 @@ func (d *Driver) planEncryption(ctx context.Context, req *csi.CreateVolumeReques
 
 	switch {
 	case mode == volume.EncryptionRawCiphertext:
-		// Never opened, never formatted: a block copy under the same owner.
+		// Never opened, never formatted: a block copy of an encrypted volume
+		// under the same owner.
 		if srcMode != "" && srcOwner != res.Namespace {
 			return nil, keyBoundary(req, "the source is under the key of namespace %q, the copy belongs to %q", srcOwner, res.Namespace)
 		}
+
+		if hasSource && srcMode == "" {
+			return nil, keyBoundary(req, "the source is a plain volume and the target class holds ciphertext of namespace %q", res.Namespace)
+		}
+
+		// It keeps the header it carries, so putting it back restores the
+		// original's identity.
+		plan.props[PropEncryptionUUID] = orUnset(fromProp(srcProps[PropEncryptionUUID]))
+		plan.props[PropEncryptionKeyVersions] = orUnset(fromProp(srcProps[PropEncryptionKeyVersions]))
 	case srcMode != "" && srcOwner != res.Namespace:
 		return nil, keyBoundary(req, "the source is under the key of namespace %q, the new volume belongs to %q", srcOwner, res.Namespace)
 	case srcMode == volume.EncryptionTenantKey, srcMode == volume.EncryptionRawCiphertext:

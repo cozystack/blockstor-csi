@@ -387,6 +387,105 @@ func TestPlanRefusesBlockCopiesAcrossKeys(t *testing.T) {
 	}
 }
 
+// TestPlanKeyBoundary walks every pairing of source and target a CSI content
+// source can produce. The decision rests on the mode and owner the source
+// recorded when it was created, never on class names.
+func TestPlanKeyBoundary(t *testing.T) {
+	const (
+		plain = ""
+		tk    = "tenant-key"
+		raw   = "raw-ciphertext"
+	)
+
+	for name, tc := range map[string]struct {
+		live     map[string]string // the source volume's props; nil when it is gone
+		recorded map[string]string // the snapshot's record of its source; nil for a volume source
+		target   string
+		allowed  bool
+	}{
+		"encrypted volume into a plain class":              {live: tenantKeyProps("tenant-a", "ready", "u-1"), target: plain},
+		"encrypted snapshot into a plain class":            {live: tenantKeyProps("tenant-a", "ready", "u-1"), recorded: tenantKeyProps("tenant-a", "ready", "u-1"), target: plain},
+		"snapshot of a deleted encrypted volume to plain":  {recorded: tenantKeyProps("tenant-a", "ready", "u-1"), target: plain},
+		"ciphertext copy into a plain class":               {live: rawProps("tenant-a"), target: plain},
+		"plain volume into a tenant-key class":             {live: map[string]string{}, target: tk},
+		"plain snapshot into a tenant-key class":           {live: map[string]string{}, recorded: map[string]string{}, target: tk},
+		"snapshot of a deleted plain volume to tenant-key": {recorded: map[string]string{"Aux/other": "x"}, target: tk},
+		"plain volume into a ciphertext class":             {live: map[string]string{}, target: raw},
+		"another namespace's volume":                       {live: tenantKeyProps("tenant-b", "ready", "u-1"), target: tk},
+		"another namespace's snapshot":                     {live: tenantKeyProps("tenant-b", "ready", "u-1"), recorded: tenantKeyProps("tenant-b", "ready", "u-1"), target: tk},
+		"snapshot cut before the volume changed owner":     {live: tenantKeyProps("tenant-a", "ready", "u-1"), recorded: tenantKeyProps("tenant-b", "ready", "u-1"), target: tk},
+		"another namespace's volume as ciphertext":         {live: tenantKeyProps("tenant-b", "ready", "u-1"), target: raw},
+		"plain volume into a plain class":                  {live: map[string]string{}, target: plain, allowed: true},
+		"same-namespace block clone":                       {live: tenantKeyProps("tenant-a", "ready", "u-1"), target: tk, allowed: true},
+		"same-namespace restore":                           {live: tenantKeyProps("tenant-a", "ready", "u-1"), recorded: tenantKeyProps("tenant-a", "ready", "u-1"), target: tk, allowed: true},
+		"same-namespace restore of a deleted volume":       {recorded: tenantKeyProps("tenant-a", "ready", "u-1"), target: tk, allowed: true},
+		"same-namespace ciphertext copy":                   {live: tenantKeyProps("tenant-a", "ready", "u-1"), target: raw, allowed: true},
+		"same-namespace ciphertext put back":               {live: rawProps("tenant-a"), target: tk, allowed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			class := tenantKeyClass
+			if tc.target == raw {
+				class = rawClass
+			}
+
+			e := newTestEnv(t, []runtime.Object{tenantKeySC(nil), pvc("tenant-a", "copy", class)})
+			if tc.live != nil {
+				e.backend.props["pvc-src"] = tc.live
+			}
+
+			src := volumeSource("pvc-src")
+			if tc.recorded != nil {
+				e.backend.snaps["snap-1"] = &volume.Snapshot{SnapshotId: volume.SnapshotId{SourceName: "pvc-src"}, ResourceDefinitionProps: tc.recorded}
+				src = snapshotSource("snap-1")
+			}
+
+			kv := []string{}
+			if tc.target != plain {
+				kv = []string{"encryption", tc.target}
+			}
+
+			plan, err := e.d.planEncryption(context.Background(), createReq("tenant-a", "copy", src), params(t, kv...), "", false)
+			if !tc.allowed {
+				wantCode(t, err, codes.InvalidArgument)
+
+				if !strings.Contains(err.Error(), "pod-based copy") {
+					t.Fatalf("err = %v, want it to point at a pod-based copy", err)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if tc.target == plain {
+				if plan != nil {
+					t.Fatalf("plan = %+v, want a plain volume", plan)
+				}
+
+				return
+			}
+
+			if plan.props[PropEncryptionMode] != tc.target || plan.props[PropEncryptionOwner] != "tenant-a" {
+				t.Fatalf("the volume must record its mode and key namespace: %v", plan.props)
+			}
+
+			if plan.props[PropEncryptionUUID] != "u-1" {
+				t.Fatalf("a copy under the same key must inherit its source's header: %v", plan.props)
+			}
+		})
+	}
+}
+
+func rawProps(owner string) map[string]string {
+	return map[string]string{
+		PropEncryptionMode:  "raw-ciphertext",
+		PropEncryptionOwner: owner,
+		PropEncryptionUUID:  "u-1",
+	}
+}
+
 // A CDI host-assisted copy creates its claim empty, in the source namespace,
 // with the target's class: the volume is new and belongs to the target.
 func TestPlanHostAssistedCopyClaim(t *testing.T) {

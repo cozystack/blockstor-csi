@@ -2722,11 +2722,12 @@ func linstorSnapshotToCSISnapshots(lsnap *lapi.Snapshot) ([]*volume.Snapshot, er
 				VolumeNumber: int(vd.VolumeNumber),
 				SnapshotName: lsnap.Name,
 			},
-			CreationTime:           creationTimeMicroSecs.Time,
-			SizeBytes:              snapSizeBytes,
-			Failed:                 failed,
-			ReadyToUse:             ready,
-			PartOfConsistencyGroup: partOfConsistencyGroup,
+			CreationTime:            creationTimeMicroSecs.Time,
+			SizeBytes:               snapSizeBytes,
+			Failed:                  failed,
+			ReadyToUse:              ready,
+			PartOfConsistencyGroup:  partOfConsistencyGroup,
+			ResourceDefinitionProps: lsnap.ResourceDefinitionProps,
 		})
 	}
 
