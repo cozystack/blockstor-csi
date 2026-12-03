@@ -80,7 +80,9 @@ A block clone or snapshot restore carries the source's LUKS header, so it is rig
 | tenant key of A | `raw-ciphertext`, owned by A | block clone (Velero backups) |
 | `raw-ciphertext` of A | tenant-key, owned by A | block clone, the header is the original's |
 | plain | plain | block clone, as in linstor-csi |
-| anything else (plain into a tenant key, A into B, a tenant key into plain) | | refused: the message says to clone with CDI's copy strategy, and for a snapshot source to restore it into a class with the same key first |
+| anything else (plain into a tenant key or into `raw-ciphertext`, A into B, a tenant key or ciphertext into plain) | | refused: the message points to a pod-based copy (CDI's copy clone or a volume populator), and for a snapshot source to restore it into a class with the same key first |
+
+The decision rests on what the source recorded about itself at creation, its `mode` and `owner-namespace` properties, never on class names: a volume records both when it is created, and a clone or restore inherits them. A snapshot is judged by the properties its source had when it was cut (LINSTOR keeps them with the snapshot), so it keeps its key after the source volume is deleted; only when the backend recorded nothing does the driver read the live source.
 
 Copies across a key boundary are CDI's host-assisted copy. CDI picks the clone strategy from the profile of the target class (`planner.go:330-344` in CDI v1.66.1); `cdi.kubevirt.io/clone-strategy: copy` on the tenant-key class makes every DataVolume clone into it a copy: CDI creates an empty claim `tmp-pvc-<uid>` with the target's class in the source namespace, a source pod reads the source and an upload pod writes into the new volume, then CDI rebinds the volume to the target claim. The driver sees an empty CreateVolume, formats a fresh LUKS2 header with a fresh volume key at the first stage, and the data arrives through the mapper. Golden images in `cozy-public` reach tenant-key disks this way, and so do clones from one tenant into another, which CDI authorises with its clone token.
 
