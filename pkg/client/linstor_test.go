@@ -24,6 +24,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -426,6 +427,105 @@ func TestLinstor_OnlySharedStoragePools(t *testing.T) {
 
 			assert.Equal(t, testcase.expectedShared, shared)
 			m.AssertExpectations(t)
+		})
+	}
+}
+
+func TestLinstor_SupportsConcurrentActivation(t *testing.T) {
+	t.Parallel()
+
+	withKinds := func(kinds ...lapi.ProviderKind) []lapi.ResourceWithVolumes {
+		ress := make([]lapi.ResourceWithVolumes, 0, len(kinds))
+		for _, kind := range kinds {
+			ress = append(ress, lapi.ResourceWithVolumes{
+				Resource: lapi.Resource{Name: ExampleResourceID},
+				Volumes:  []lapi.Volume{{ProviderKind: kind}},
+			})
+		}
+
+		return ress
+	}
+
+	testcases := []struct {
+		name          string
+		resources     []lapi.ResourceWithVolumes
+		listErr       error
+		expected      bool
+		expectedError string
+	}{
+		{
+			name:      "thick LVM",
+			resources: withKinds(lapi.LVM, lapi.LVM),
+			expected:  true,
+		},
+		{
+			name:      "remote SPDK",
+			resources: withKinds(providerRemoteSPDK),
+			expected:  true,
+		},
+		{
+			// A thin pool is activated on one node at a time.
+			name:      "thin LVM",
+			resources: withKinds(lapi.LVM_THIN, lapi.LVM_THIN),
+		},
+		{
+			name:      "thin ZFS",
+			resources: withKinds(lapi.ZFS_THIN),
+		},
+		{
+			name:      "diskless copies are ignored",
+			resources: withKinds(lapi.LVM, lapi.DISKLESS),
+			expected:  true,
+		},
+		{
+			name:      "only diskless copies",
+			resources: withKinds(lapi.DISKLESS),
+		},
+		{
+			// The resource cache ignores the Resource filter and answers with every resource of the cluster.
+			name: "other resources are ignored",
+			resources: append(withKinds(lapi.LVM), lapi.ResourceWithVolumes{
+				Resource: lapi.Resource{Name: "other-resource"},
+				Volumes:  []lapi.Volume{{ProviderKind: lapi.ZFS}},
+			}),
+			expected: true,
+		},
+		{
+			name: "only other resources",
+			resources: []lapi.ResourceWithVolumes{{
+				Resource: lapi.Resource{Name: "other-resource"},
+				Volumes:  []lapi.Volume{{ProviderKind: lapi.LVM}},
+			}},
+		},
+		{
+			name: "no resources",
+		},
+		{
+			name:          "list error",
+			listErr:       errors.New("controller unavailable"),
+			expectedError: "failed to list resources for '" + ExampleResourceID + "': controller unavailable",
+		},
+	}
+
+	for _, testcase := range testcases {
+		t.Run(testcase.name, func(t *testing.T) {
+			t.Parallel()
+
+			cached := true
+			r := mocks.ResourceProvider{}
+			r.EXPECT().GetResourceView(mock.Anything, []*lapi.ListOpts{{Resource: []string{ExampleResourceID}, Cached: &cached}}).Return(testcase.resources, testcase.listErr)
+
+			cl := Linstor{client: &lc.HighLevelClient{Client: &lapi.Client{Resources: &r}}, log: logrus.WithField("test", t.Name())}
+
+			concurrent, err := cl.SupportsConcurrentActivation(context.Background(), volume.ID{ResourceName: ExampleResourceID})
+			if testcase.expectedError != "" {
+				assert.EqualError(t, err, testcase.expectedError)
+			} else {
+				assert.NoError(t, err)
+			}
+
+			assert.Equal(t, testcase.expected, concurrent)
+			r.AssertExpectations(t)
 		})
 	}
 }

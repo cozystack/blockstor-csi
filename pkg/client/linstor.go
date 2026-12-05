@@ -1095,6 +1095,49 @@ func (s *Linstor) OnlySharedStoragePools(ctx context.Context, pools []string) (b
 	return true, nil
 }
 
+// providerRemoteSPDK is missing from golinstor's provider kinds.
+const providerRemoteSPDK lapi.ProviderKind = "REMOTE_SPDK"
+
+// concurrentActivationProviders can activate a volume of a shared storage pool on several nodes at once.
+// LINSTOR refuses the dual-active window for other providers: a thin pool is activated on one node at a time.
+var concurrentActivationProviders = []lapi.ProviderKind{lapi.LVM, providerRemoteSPDK}
+
+// SupportsConcurrentActivation reports whether every diskful volume of the resource is backed by a provider in
+// concurrentActivationProviders, so the resource may be active on several nodes of its shared storage pool at once.
+// A resource without diskful volumes is reported as unsupported.
+func (s *Linstor) SupportsConcurrentActivation(ctx context.Context, id volume.ID) (bool, error) {
+	cached := true
+
+	ress, err := s.client.Resources.GetResourceView(ctx, &lapi.ListOpts{Resource: []string{id.ResourceName}, Cached: &cached})
+	if err != nil {
+		return false, fmt.Errorf("failed to list resources for '%s': %w", id.ResourceName, err)
+	}
+
+	diskful := false
+
+	for i := range ress {
+		// The resource cache ignores the Resource filter and answers with every resource of the cluster.
+		if ress[i].Name != id.ResourceName {
+			continue
+		}
+
+		for j := range ress[i].Volumes {
+			kind := ress[i].Volumes[j].ProviderKind
+			if kind == lapi.DISKLESS {
+				continue
+			}
+
+			if !slices.Contains(concurrentActivationProviders, kind) {
+				return false, nil
+			}
+
+			diskful = true
+		}
+	}
+
+	return diskful, nil
+}
+
 func (s *Linstor) CompatibleSnapshotId(name string) string {
 	invalid := validResourceName(name)
 	if invalid == nil {

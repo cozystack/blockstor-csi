@@ -810,6 +810,24 @@ func (d *Driver) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest)
 	return &csi.DeleteVolumeResponse{}, nil
 }
 
+// rwxBlockNeedsValidation reports whether an RWX block attachment of vol must pass the KubeVirt VM ownership check.
+// DRBD's allow-two-primaries needs guarding, and so does a shared storage pool that activates a volume on one node at
+// a time, such as a thin pool: only a live migration may hold it on two nodes. On a shared-storage-safe stack whose
+// pool supports concurrent activation users coordinate access themselves. Everything else, including cache stacks
+// provisioned before this check, stays validated.
+func (d *Driver) rwxBlockNeedsValidation(ctx context.Context, vol *volume.Info) (bool, error) {
+	if !vol.SharedStorageSafe {
+		return true, nil
+	}
+
+	concurrent, err := d.linstorClient.SupportsConcurrentActivation(ctx, vol.ID)
+	if err != nil {
+		return false, err
+	}
+
+	return !concurrent, nil
+}
+
 // ControllerPublishVolume https://github.com/container-storage-interface/spec/blob/v1.13.0/spec.md#controllerpublishvolume
 func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csi.ControllerPublishVolumeRequest) (*csi.ControllerPublishVolumeResponse, error) {
 	if req.GetVolumeId() == "" {
@@ -854,12 +872,18 @@ func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csi.Controlle
 	// ReadWriteMany block volume
 	rwxBlock := req.VolumeCapability.AccessMode.GetMode() == csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER && req.VolumeCapability.GetBlock() != nil
 
-	// Only DRBD's allow-two-primaries needs guarding; a shared-storage-safe stack has none, and users coordinate
-	// access themselves. Everything else, including cache stacks provisioned before this check, stays validated.
-	if rwxBlock && !existingVolume.SharedStorageSafe && d.rwxBlockValidator != nil {
-		if _, err := d.rwxBlockValidator.ValidateAttachment(ctx, req.GetVolumeId()); err != nil {
-			return nil, status.Errorf(codes.FailedPrecondition,
+	if rwxBlock && d.rwxBlockValidator != nil {
+		validate, err := d.rwxBlockNeedsValidation(ctx, existingVolume)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal,
 				"ControllerPublishVolume failed for %s: %v", req.GetVolumeId(), err)
+		}
+
+		if validate {
+			if _, err := d.rwxBlockValidator.ValidateAttachment(ctx, req.GetVolumeId()); err != nil {
+				return nil, status.Errorf(codes.FailedPrecondition,
+					"ControllerPublishVolume failed for %s: %v", req.GetVolumeId(), err)
+			}
 		}
 	}
 
