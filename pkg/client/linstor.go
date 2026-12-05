@@ -1116,6 +1116,11 @@ func (s *Linstor) SupportsConcurrentActivation(ctx context.Context, id volume.ID
 	diskful := false
 
 	for i := range ress {
+		// The resource cache ignores the Resource filter and answers with every resource of the cluster.
+		if ress[i].Name != id.ResourceName {
+			continue
+		}
+
 		for j := range ress[i].Volumes {
 			kind := ress[i].Volumes[j].ProviderKind
 			if kind == lapi.DISKLESS {

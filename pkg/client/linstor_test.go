@@ -437,7 +437,10 @@ func TestLinstor_SupportsConcurrentActivation(t *testing.T) {
 	withKinds := func(kinds ...lapi.ProviderKind) []lapi.ResourceWithVolumes {
 		ress := make([]lapi.ResourceWithVolumes, 0, len(kinds))
 		for _, kind := range kinds {
-			ress = append(ress, lapi.ResourceWithVolumes{Volumes: []lapi.Volume{{ProviderKind: kind}}})
+			ress = append(ress, lapi.ResourceWithVolumes{
+				Resource: lapi.Resource{Name: ExampleResourceID},
+				Volumes:  []lapi.Volume{{ProviderKind: kind}},
+			})
 		}
 
 		return ress
@@ -477,6 +480,22 @@ func TestLinstor_SupportsConcurrentActivation(t *testing.T) {
 		{
 			name:      "only diskless copies",
 			resources: withKinds(lapi.DISKLESS),
+		},
+		{
+			// The resource cache ignores the Resource filter and answers with every resource of the cluster.
+			name: "other resources are ignored",
+			resources: append(withKinds(lapi.LVM), lapi.ResourceWithVolumes{
+				Resource: lapi.Resource{Name: "other-resource"},
+				Volumes:  []lapi.Volume{{ProviderKind: lapi.ZFS}},
+			}),
+			expected: true,
+		},
+		{
+			name: "only other resources",
+			resources: []lapi.ResourceWithVolumes{{
+				Resource: lapi.Resource{Name: "other-resource"},
+				Volumes:  []lapi.Volume{{ProviderKind: lapi.LVM}},
+			}},
 		},
 		{
 			name: "no resources",
