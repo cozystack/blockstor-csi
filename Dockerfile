@@ -28,7 +28,7 @@ ARG LINSTOR_WAIT_UNTIL
 
 # cryptsetup-bin, util-linux (blkid, blockdev) and drbd-utils (drbdsetup
 # status) serve tenant-key volumes, which the node plugin opens with LUKS2
-# above DRBD.
+# above the volume's device.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       xfsprogs e2fsprogs nfs-common \
       cryptsetup-bin util-linux drbd-utils \

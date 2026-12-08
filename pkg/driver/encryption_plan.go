@@ -189,7 +189,7 @@ func (d *Driver) planEncryption(ctx context.Context, req *csi.CreateVolumeReques
 	}
 
 	if slices.Contains(params.LayerList, devicelayerkind.Luks) {
-		return nil, status.Errorf(codes.InvalidArgument, "CreateVolume failed for %s: encryption %q opens LUKS above DRBD; remove luks from the layer list", req.GetName(), mode)
+		return nil, status.Errorf(codes.InvalidArgument, "CreateVolume failed for %s: encryption %q opens LUKS in the node plugin; remove luks from the layer list", req.GetName(), mode)
 	}
 
 	if nfsExport {

@@ -1,6 +1,8 @@
 # Tenant-key encryption
 
-A StorageClass with `linstor.csi.linbit.com/encryption: tenant-key` gives volumes that are encrypted with the key of the namespace their PVC lives in. The storage provisions plain DRBD resources; the node plugin opens LUKS2 above the DRBD device on the node where the volume is attached, so replicas, resync and diskless attach carry only ciphertext. kubelet delivers the key as the node-stage Secret. No other component reads a tenant Secret, and the storage stays plain LINSTOR: nothing here depends on blockstor.
+A StorageClass with `blockstor.cozystack.io/encryption: tenant-key` gives volumes that are encrypted with the key of the namespace their PVC lives in. The storage provisions plain resources; the node plugin opens LUKS2 above the volume's device (DRBD, or the storage-layer device of a class without DRBD) on the node where the volume is attached, so replicas, resync, diskless attach and the storage pool carry only ciphertext. kubelet delivers the key as the node-stage Secret. No other component reads a tenant Secret, and the storage stays plain LINSTOR: nothing here depends on blockstor.
+
+The mode has its own parameter, outside `linstor.csi.linbit.com/`, because other tools parse that namespace with the upstream rules: the piraeus-operator admission webhook reads `linstor.csi.linbit.com/encryption` as a boolean and refuses a class that sets it to anything else. That parameter keeps its upstream meaning (LINSTOR's own LUKS layer).
 
 ## StorageClass
 
@@ -9,6 +11,8 @@ apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
   name: replicated-tenant-key
+  labels:
+    encryption.cozystack.io/mode: tenant-key
   annotations:
     # Copies into this class go through CDI's host-assisted copy, see below.
     cdi.kubevirt.io/clone-strategy: copy
@@ -18,7 +22,7 @@ parameters:
   linstor.csi.linbit.com/autoPlace: "3"
   linstor.csi.linbit.com/layerList: "drbd storage"
   linstor.csi.linbit.com/allowRemoteVolumeAccess: "true"
-  linstor.csi.linbit.com/encryption: "tenant-key"
+  blockstor.cozystack.io/encryption: "tenant-key"
   csi.storage.k8s.io/node-stage-secret-name: default.encryption-key
   csi.storage.k8s.io/node-stage-secret-namespace: ${pvc.namespace}
   csi.storage.k8s.io/node-expand-secret-name: default.encryption-key
@@ -27,34 +31,41 @@ volumeBindingMode: Immediate
 allowVolumeExpansion: true
 ```
 
-CreateVolume refuses (`InvalidArgument`) a tenant-key class whose node-stage Secret namespace is anything but `${pvc.namespace}`, one without a node-stage Secret, `luks` in the layer list, ReadWriteMany filesystem volumes and consistency groups. It needs `--extra-create-metadata` on external-provisioner (`FailedPrecondition` otherwise).
+The driver reads only the parameters; the label is for discovery by UIs and integrators. CreateVolume refuses (`InvalidArgument`) a tenant-key class whose node-stage Secret namespace is anything but `${pvc.namespace}`, one without a node-stage Secret, `luks` in the layer list, ReadWriteMany filesystem volumes and consistency groups, and any value of `blockstor.cozystack.io/encryption` other than `tenant-key` and `raw-ciphertext`. It needs `--extra-create-metadata` on external-provisioner (`FailedPrecondition` otherwise).
 
-`linstor.csi.linbit.com/encryption: raw-ciphertext` makes a class for block copies of tenant-key volumes that are staged without opening LUKS. Map the tenant-key class to it in Velero's node-agent `backupPVC` configuration and the data mover backs up ciphertext, header included; the backup is then useless without the tenant's passphrase and salt, and deleting the key shreds it too. Filesystem volumes cannot be backed up this way.
+A class with `layerList: storage` works the same way: LUKS opens above the zvol or LV the storage layer hands out, under the same rules. Only the check whether another node holds the volume differs, since there is no DRBD to ask.
+
+`blockstor.cozystack.io/encryption: raw-ciphertext` makes a class for block copies of tenant-key volumes that are staged without opening LUKS, for backups; see below.
 
 ## Key Secret
 
+The key is a random 32-byte key-encryption key (KEK). It is made once, when the namespace's key is first set, and never changes while the key exists. The Secret holds it wrapped:
+
 | Data key | Meaning |
 |---|---|
-| `passphrase` | current passphrase |
-| `passphrase.<keyID>` | an earlier passphrase, kept while a volume still needs it |
-| `salt` | at least 16 random bytes (cozystack-api writes 32), fixed while the key exists |
-| `key-id` | public ID of the current version (optional, see below) |
+| `kek-id` | stable ID of the KEK |
+| `wrapped-kek` | base64 of a 12-byte nonce followed by AES-256-GCM(wrapKey, KEK), with `kek-id` as additional data |
+| `salt` | base64 of at least 16 random bytes (32 are written) |
+| `wrap` | how wrapKey is derived: `passphrase` or `raw-key` |
+| `passphrase` | the passphrase, for `wrap: passphrase` |
+| `raw-key` | base64 of a 32-byte key, for `wrap: raw-key` |
 
-The keyslot key of every version is HKDF-SHA256(passphrase, salt, info `cozystack.io/tenant-key/v1`), 32 bytes, passed to cryptsetup on stdin or through a pipe. Each volume's LUKS2 header holds a random volume key; Argon2id protects the keyslot. Deleting the Secret deletes the salt, after which no passphrase opens the volumes again.
+wrapKey is Argon2id(passphrase, salt; 3 passes, 64 MiB, 4 lanes, 32 bytes) for `passphrase` and HKDF-SHA256(raw key, salt, info `cozystack.io/tenant-kek-wrap/v1`, 32 bytes) for `raw-key`. The node sees the Secret's data and never its annotations, so the Argon2id parameters are fixed per `wrap` value; other parameters would come with a new `wrap` value. Every value is text, because kubelet hands the Secret to the plugin as protobuf strings and refuses bytes that are not UTF-8. `pkg/luks/keys_test.go` holds golden vectors for the whole format.
 
-`key-id` is an addition to the canonical Secret of the design: kubelet passes a node-stage Secret's data but not its annotations, so without it the node cannot name the version a volume was rotated to. Without `key-id` the volume records the version as `unknown`, which keeps every retired version in use.
+The node plugin derives wrapKey, unwraps the KEK, opens or formats the volume with it and wipes it. A new passphrase re-wraps the same KEK: no header changes, no per-volume work, and it works with volumes open, during live migration, and for snapshots and ciphertext backups made before. Deleting the Secret deletes the only copy of the KEK, after which no passphrase opens the volumes again; a backup of the Secret (an etcd backup, for instance) keeps the key alive until it expires.
 
 ## What the node plugin does
 
-The plugin now advertises `STAGE_UNSTAGE_VOLUME`. Staging is a no-op for every volume that is not tenant-key; those are published straight from DRBD as before. For tenant-key volumes:
+The plugin advertises `STAGE_UNSTAGE_VOLUME`. Staging is a no-op for every volume that is not tenant-key; those are published straight from their device as before. For tenant-key volumes:
 
-- `NodeStageVolume` opens `/dev/drbdN` as `/dev/mapper/bcsi-<volume>`. A mapper of that name is reused only if it is LUKS2 and maps that DRBD device. A header is opened with the current version, or a retired one; its UUID must match the one recorded. A device without a header is formatted only if its recorded phase is `new` (or `formatting`, a first attempt that never finished) and blkid finds nothing on it; `formatting` is recorded before `luksFormat`. A volume recorded as formatted whose header is gone is refused, never formatted again. A filesystem volume gets its filesystem on the mapper (LINSTOR does not create one for these volumes; it would land below LUKS).
-- Header changes (format, rotation) run only when no other node holds the volume: no DRBD peer is Primary (`drbdsetup status`), LINSTOR reports no other node `InUse`, and `allow-two-primaries` is not set on the resource definition. Otherwise a new volume waits (`Unavailable`) and an existing one is only opened, which is what a live-migration target needs.
-- Rotation: when the current version has no keyslot, it is added with the version that opened the header and the retired version's keyslot is removed; keyslots of other retired versions in the Secret are removed too, keyslots nothing in the Secret opens are kept.
-- `NodePublishVolume` mounts or binds the mapper. It never falls back to the DRBD device of a tenant-key volume that is not open.
-- `NodeUnstageVolume` closes the mapper. `NodeExpandVolume` waits until the DRBD device has grown by the requested size plus the header, then runs `cryptsetup resize` and grows the filesystem. Mappers are opened with `--disable-keyring`, so resize needs no key.
-- A missing or malformed Secret fails the stage with `FailedPrecondition` before anything is touched; kubelet itself keeps the pod in `ContainerCreating` while the Secret does not exist.
-- All binaries run with `DM_DISABLE_UDEV=1`: inside a container that shares the host's `/run/udev` (Talos), cryptsetup otherwise waits forever for a udev cookie.
+- `NodeStageVolume` opens the device as `/dev/mapper/bcsi-<volume>`. A mapper of that name is reused only if it is LUKS2 and maps that device. A header is opened with the KEK; its UUID and the ID of its KEK must match the ones recorded, so a volume of a destroyed key is refused with both key IDs named. A device without a header is formatted only if its recorded phase is `new` (or `formatting`, a first attempt that never finished) and blkid finds nothing on it; `formatting` is recorded before `luksFormat`. A volume recorded as formatted whose header is gone is refused, never formatted again. A filesystem volume gets its filesystem on the mapper (LINSTOR does not create one for these volumes; it would land below LUKS).
+- A format runs only when no other node holds the volume: no DRBD peer is Primary (`drbdsetup status`, DRBD devices only), LINSTOR reports no other node `InUse`, and `allow-two-primaries` is not set on the resource definition. Otherwise a new volume waits (`Unavailable`); an existing one is opened, which is what a live-migration target needs.
+- Mappers are opened with `--allow-discards`, so space freed in the volume returns to thin storage. Whoever reads the backing device sees which blocks are free; the data is what this protects.
+- Every open and close of a mapper records an event on the claim, `TenantKeyVolumeOpened` or `TenantKeyVolumeClosed`, with the node and the KEK ID and never key material. Events are best effort: without a ServiceAccount token or RBAC the plugin logs them and carries on.
+- `NodePublishVolume` mounts or binds the mapper. It never falls back to the raw device of a tenant-key volume that is not open.
+- `NodeUnstageVolume` closes the mapper. `NodeExpandVolume` waits until the device has grown by the requested size plus the header, then runs `cryptsetup resize` and grows the filesystem. Mappers are opened with `--disable-keyring`, so resize needs no key.
+- A missing or malformed Secret, or one whose wrapping secret does not unwrap its KEK, fails the stage with `FailedPrecondition` before anything is touched; kubelet itself keeps the pod in `ContainerCreating` while the Secret does not exist.
+- All binaries run with `DM_DISABLE_UDEV=1`: inside a container that shares the host's `/run/udev` (Talos), cryptsetup otherwise waits forever for a udev cookie. cryptsetup keeps its locks in `/run/cryptsetup`, which must be writable (a hostPath, so the locks are shared with every other cryptsetup on the node).
 
 ## State on the resource definition
 
@@ -64,11 +75,15 @@ The plugin now advertises `STAGE_UNSTAGE_VOLUME`. Staging is a no-op for every v
 | `Aux/tenant-key.cozystack.io/owner-namespace` | namespace whose key the volume is under |
 | `Aux/tenant-key.cozystack.io/phase` | `new`, `formatting`, `formatted`, `ready`, `raw-restore` |
 | `Aux/tenant-key.cozystack.io/luks-uuid` | UUID of the header, once known |
-| `Aux/tenant-key.cozystack.io/key-versions` | comma-separated key IDs the header holds; `unknown` marks an incomplete list |
+| `Aux/tenant-key.cozystack.io/kek-id` | ID of the KEK the keyslot opens with, once known |
 | `Aux/tenant-key.cozystack.io/mkfs-params` | mkfs options from the class, applied on the mapper |
 | `Aux/tenant-key.cozystack.io/reserve-bytes` | space provisioned above the reported capacity; expansion keeps it |
 
-`-` stands for an empty value. These properties are how a controller counts the versions volumes still need (design §4 `Usage`): a retired version may be pruned once no volume of the namespace lists it and none lists `unknown`.
+`-` stands for an empty value. The prefix avoids the words blockstor's REST API redacts in property names (`encrypt`, `secret`, `passphrase`).
+
+## Sizes
+
+The payload starts at a fixed 32 MiB (`luksFormat --offset`): left to itself, cryptsetup aligned it there anyway on the devices measured, and a fixed offset keeps it independent of the device and of the cryptsetup version. A tenant-key volume is provisioned 33 MiB above the request and reports the request, so its payload is never smaller than a plain volume of the same request, whatever the storage rounds to: a copy of a plain image into a tenant-key volume of the image's size fits. A snapshot reports the same user-visible size as its source, so it restores into a claim of the source's size, and a restore does not grow from one generation to the next.
 
 ## Clones, snapshots, golden images, backups
 
@@ -76,13 +91,13 @@ A block clone or snapshot restore carries the source's LUKS header, so it is rig
 
 | Source | Target | CreateVolume |
 |---|---|---|
-| tenant key of namespace A | tenant-key, owned by A | block clone; the header, its UUID and versions come along |
+| tenant key of namespace A | tenant-key, owned by A | block clone; the header, its UUID and KEK ID come along |
 | tenant key of A | `raw-ciphertext`, owned by A | block clone (Velero backups) |
 | `raw-ciphertext` of A | tenant-key, owned by A | block clone, the header is the original's |
 | plain | plain | block clone, as in linstor-csi |
-| anything else (plain into a tenant key or into `raw-ciphertext`, A into B, a tenant key or ciphertext into plain) | | refused: the message points to a pod-based copy (CDI's copy clone or a volume populator), and for a snapshot source to restore it into a class with the same key first |
+| anything else (plain into a tenant key or into `raw-ciphertext`, A into B, a tenant key or ciphertext into plain) | | refused: the message names the source's key and points to a pod-based copy (CDI's copy clone or a volume populator), and for a snapshot source to restore it into a class with the same key first |
 
-The decision rests on what the source recorded about itself at creation, its `mode` and `owner-namespace` properties, never on class names: a volume records both when it is created, and a clone or restore inherits them. A snapshot is judged by the properties its source had when it was cut (LINSTOR keeps them with the snapshot), so it keeps its key after the source volume is deleted; only when the backend recorded nothing does the driver read the live source.
+The decision rests on what the source recorded about itself, its `mode`, `owner-namespace` and `kek-id` properties, never on class names. A snapshot is judged by the properties its source had when it was cut (LINSTOR keeps them with the snapshot), so it keeps its key after the source volume is deleted; only when the backend recorded nothing does the driver read the live source. CreateVolume cannot see which KEK the target namespace holds now, since only kubelet reads key Secrets; a copy within one namespace inherits the source's KEK ID, and the node refuses it if the namespace's key was destroyed and set again since.
 
 Copies across a key boundary are CDI's host-assisted copy. CDI picks the clone strategy from the profile of the target class (`planner.go:330-344` in CDI v1.66.1); `cdi.kubevirt.io/clone-strategy: copy` on the tenant-key class makes every DataVolume clone into it a copy: CDI creates an empty claim `tmp-pvc-<uid>` with the target's class in the source namespace, a source pod reads the source and an upload pod writes into the new volume, then CDI rebinds the volume to the target claim. The driver sees an empty CreateVolume, formats a fresh LUKS2 header with a fresh volume key at the first stage, and the data arrives through the mapper. Golden images in `cozy-public` reach tenant-key disks this way, and so do clones from one tenant into another, which CDI authorises with its clone token.
 
@@ -99,20 +114,19 @@ Without them, a host-assisted copy's PV names the source namespace's Secret: the
 
 Backups:
 
-- `linstor.csi.linbit.com/encryption: raw-ciphertext` makes a class for block copies of tenant-key volumes that are staged without opening LUKS. Mapped to the tenant-key class in Velero's node-agent `backupPVC` configuration, the data mover backs up ciphertext, header included; deleting the key shreds the backup too. Filesystem volumes cannot be backed up this way.
-- A Velero restore target in a tenant-key class is recorded as `raw-restore`: it is staged without LUKS while it has no header, so the data mover writes the backed-up ciphertext; once a header is there, it is opened like any other volume.
+- A `raw-ciphertext` class holds block copies of tenant-key volumes that are staged without opening LUKS. Mapped to the tenant-key class in Velero's node-agent `backupPVC` configuration (with `readOnly: true`), the data mover backs up ciphertext, header included; it is useless without the tenant's key, and deleting the key shreds it too. Without that mapping the data mover would open the volume with the tenant's key and back up plaintext. Filesystem volumes cannot be backed up this way.
+- A raw-ciphertext volume is always published read-only, and its device is marked read-only on the node: nothing legitimate writes into it, and a write destroys the ciphertext. Anyone who can still write to the device (a privileged pod on the node, the storage itself) can destroy a backup copy in the same way; the copy protects confidentiality, not integrity.
+- A Velero restore target in a tenant-key class is recorded as `raw-restore`: it is staged without LUKS while it has no header, so the data mover writes the backed-up ciphertext; once a header is there, it is opened like any other volume. The KEK never changes, so a backup opens with the namespace's key for as long as the key exists.
 
 ## On-disk format
 
 | | |
 |---|---|
-| keyslot key | HKDF-SHA256(passphrase, salt, `cozystack.io/tenant-key/v1`), 32 raw bytes, fed to `cryptsetup --key-file -` |
-| header | LUKS2, `--luks2-metadata-size 16k --luks2-keyslots-size 16352k`, data at 16 MiB |
+| keyslot | one, PBKDF2-SHA256 with 1000 iterations (the minimum): its key file is the random 32-byte KEK, so stretching buys nothing and would slow every stage |
+| header | LUKS2, `--luks2-metadata-size 16k --luks2-keyslots-size 16352k`, payload at 32 MiB (`--offset 65536`) |
 | cipher | `aes-xts-plain64`, 512-bit volume key, random per volume |
-| keyslot | Argon2id; memory and time from `--encryption-pbkdf-memory-kib` (default 262144) and `--encryption-iter-time-ms` (default: cryptsetup's) |
+| discards | passed through (`--allow-discards` on every open) |
 | sector size | cryptsetup's choice |
-
-Tenant-key volumes are provisioned 32 MiB above the requested size and report only the request, so the payload under the 16 MiB header is never smaller than what was asked for.
 
 ## Admission
 
@@ -122,9 +136,9 @@ Tenant-key volumes are provisioned 32 MiB above the requested size and report on
 
 - Image: `ghcr.io/cozystack/blockstor-csi`, with cryptsetup, blkid and drbdsetup. Patched provisioner: `ghcr.io/cozystack/blockstor-csi-provisioner`.
 - Controller RBAC in addition to linstor-csi's is in [`deploy/tenant-key/rbac.yaml`](../deploy/tenant-key/rbac.yaml): `get` on PVCs, StorageClasses, `volumeclonesources.cdi.kubevirt.io`, `datauploads.velero.io` and `datadownloads.velero.io`. No Secret access.
-- `--encryption-pbkdf-memory-kib` (default 262144) and `--encryption-iter-time-ms` bound the Argon2id cost of new keyslots, so concurrent stages do not exhaust the plugin's memory.
+- The node plugin needs `/run/cryptsetup` writable (hostPath), and for the events a ServiceAccount token with the node rules in the same file: `get` on PersistentVolumes, `create` and `patch` on events.
 - Rolling back to linstor-csi once a tenant-key volume exists is not supported: linstor-csi would publish the LUKS device itself.
 
 ## Testing
 
-`go test ./pkg/...` runs the node-side state machine against a fake cryptsetup and blkid (`pkg/luks/lukstest`) and the controller's checks and owner resolution against fake LINSTOR and Kubernetes clients; the provisioner patch has its own tests. `hack/e2e-tenant-key.sh` runs on a real cluster: ciphertext on DRBD, restart, a volume provisioned before its key, rotation, block clones refused into a plain class and across keys, CDI copies of a plain volume and into another tenant, and lock on key deletion.
+`go test ./pkg/...` runs the key format against golden vectors, the node-side state machine against a fake cryptsetup and blkid (`pkg/luks/lukstest`), and the controller's checks and owner resolution against fake LINSTOR and Kubernetes clients; the provisioner patch has its own tests. `hack/e2e-tenant-key.sh` runs on a real cluster and writes key Secrets with `hack/tenant-key-secret`: ciphertext on DRBD, one keyslot with the payload at 32 MiB and discards on, an open event, restart, a volume provisioned before its key, a passphrase change that leaves the header alone, block clones refused into a plain class and across keys, a read-only ciphertext copy that carries the header, CDI copies of a plain volume and into another tenant, lock on key deletion, and with the matching variables set, a snapshot restored at the source's size and a class without DRBD.
