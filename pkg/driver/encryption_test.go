@@ -1056,3 +1056,21 @@ func TestSnapshotSizeIsTheUserVisibleSize(t *testing.T) {
 		}
 	}
 }
+
+func TestRawCiphertextIsPublishedReadOnly(t *testing.T) {
+	rw := &csi.VolumeCapability{AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER}}
+
+	for name, tc := range map[string]struct {
+		req  *csi.NodePublishVolumeRequest
+		want bool
+	}{
+		"plain":          {req: &csi.NodePublishVolumeRequest{VolumeCapability: rw}},
+		"tenant-key":     {req: &csi.NodePublishVolumeRequest{VolumeCapability: rw, VolumeContext: map[string]string{VolumeContextEncryption: "tenant-key"}}},
+		"raw-ciphertext": {req: &csi.NodePublishVolumeRequest{VolumeCapability: rw, VolumeContext: map[string]string{VolumeContextEncryption: "raw-ciphertext"}}, want: true},
+		"asked readonly": {req: &csi.NodePublishVolumeRequest{VolumeCapability: rw, Readonly: true}, want: true},
+	} {
+		if got := publishReadOnly(tc.req); got != tc.want {
+			t.Fatalf("%s: read-only = %v, want %v", name, got, tc.want)
+		}
+	}
+}

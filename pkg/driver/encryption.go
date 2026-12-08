@@ -503,6 +503,17 @@ func (d *Driver) tenantKeyPublishSource(ctx context.Context, volID volume.ID, de
 	return "", status.Errorf(codes.FailedPrecondition, "%s failed for %s: the tenant-key volume is not open on this node; NodeStageVolume has to open it first", method, volID)
 }
 
+// publishReadOnly reports whether a volume is published read-only. A
+// raw-ciphertext volume always is: it is a block copy of a tenant-key
+// volume for a backup to read, and a write into it can only destroy the
+// ciphertext. A read-only publish also marks the device itself read-only
+// on the node, so the data mover cannot write into it even by mistake.
+func publishReadOnly(req *csi.NodePublishVolumeRequest) bool {
+	return req.GetReadonly() ||
+		req.GetVolumeCapability().GetAccessMode().GetMode() == csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY ||
+		req.GetVolumeContext()[VolumeContextEncryption] == volume.EncryptionRawCiphertext
+}
+
 // expandTenantKey grows the mapper once the backing device grew. It reports
 // whether the volume is a mapped tenant-key volume at all.
 func (d *Driver) expandTenantKey(ctx context.Context, volID volume.ID, requiredBytes int64) (bool, error) {
