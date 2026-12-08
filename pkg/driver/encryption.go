@@ -52,7 +52,7 @@ const (
 // external-provisioner shipped with this driver: for a claim in a platform
 // namespace it writes the PV's node secret references with this namespace.
 const (
-	VolumeContextEncryption      = linstor.ParameterNamespace + "/encryption"
+	VolumeContextEncryption      = volume.EncryptionModeParameter
 	VolumeContextSecretNamespace = linstor.ParameterNamespace + "/secret-namespace"
 )
 

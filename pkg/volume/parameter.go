@@ -91,8 +91,8 @@ type Parameters struct {
 	Disklessonremaining bool
 	// Encrypt volumes if true.
 	Encryption bool
-	// EncryptionMode is set when the encryption parameter names a node-side
-	// mode instead of a boolean: EncryptionTenantKey or EncryptionRawCiphertext.
+	// EncryptionMode is the node-side encryption EncryptionModeParameter
+	// asks for: EncryptionTenantKey, EncryptionRawCiphertext or "".
 	EncryptionMode string
 	// AllowRemoteVolumeAccess if true, volumes may be accessed over the network.
 	AllowRemoteVolumeAccess RemoteAccessPolicy
@@ -132,9 +132,18 @@ type Parameters struct {
 
 const DefaultDisklessStoragePoolName = "DfltDisklessStorPool"
 
+// EncryptionModeParameter selects node-side encryption. It lives outside
+// this driver's parameter namespace, which other tools parse with the upstream
+// rules: the piraeus-operator admission webhook reads
+// linstor.csi.linbit.com/encryption as a boolean and refuses any other value.
 const (
-	// EncryptionTenantKey opens LUKS above DRBD in the node plugin, with the key
-	// kubelet delivers as the node-stage Secret.
+	EncryptionParameterNamespace = "blockstor.cozystack.io"
+	EncryptionModeParameter      = EncryptionParameterNamespace + "/encryption"
+)
+
+const (
+	// EncryptionTenantKey opens LUKS above the storage device in the node
+	// plugin, with the key kubelet delivers as the node-stage Secret.
 	EncryptionTenantKey = "tenant-key"
 	// EncryptionRawCiphertext stages a copy of a tenant-key volume without
 	// opening LUKS, for backups that keep the ciphertext.
@@ -193,6 +202,19 @@ func NewParameters(params map[string]string, topologyPrefix string) (Parameters,
 			p.Properties[k] = v
 
 			continue
+		case EncryptionParameterNamespace:
+			if rawkey != "encryption" {
+				return p, fmt.Errorf("invalid parameter: unknown key %q", k)
+			}
+
+			switch v {
+			case EncryptionTenantKey, EncryptionRawCiphertext:
+				p.EncryptionMode = v
+			default:
+				return p, fmt.Errorf("invalid %s %q: want %q or %q", EncryptionModeParameter, v, EncryptionTenantKey, EncryptionRawCiphertext)
+			}
+
+			continue
 		case linstor.ParameterNamespace, "":
 			parsed, err := paramKeyString(strings.ToLower(rawkey))
 			if err != nil {
@@ -244,17 +266,12 @@ func NewParameters(params map[string]string, topologyPrefix string) (Parameters,
 		case donotplacewithregex:
 			p.DoNotPlaceWithRegex = v
 		case encryption:
-			switch v {
-			case EncryptionTenantKey, EncryptionRawCiphertext:
-				p.EncryptionMode = v
-			default:
-				e, err := strconv.ParseBool(v)
-				if err != nil {
-					return p, fmt.Errorf("invalid encryption %q: want a boolean, %q or %q", v, EncryptionTenantKey, EncryptionRawCiphertext)
-				}
-
-				p.Encryption = e
+			e, err := strconv.ParseBool(v)
+			if err != nil {
+				return p, err
 			}
+
+			p.Encryption = e
 		case disklessonremaining:
 			d, err := strconv.ParseBool(v)
 			if err != nil {

@@ -526,24 +526,26 @@ func TestParameters_ToResourceGroupModify(t *testing.T) {
 
 func TestNewParametersEncryptionMode(t *testing.T) {
 	for _, tc := range []struct {
-		value   string
+		params  map[string]string
 		mode    string
 		enabled bool
 		wantErr bool
 	}{
-		{value: "tenant-key", mode: volume.EncryptionTenantKey},
-		{value: "raw-ciphertext", mode: volume.EncryptionRawCiphertext},
-		{value: "true", enabled: true},
-		{value: "false"},
-		{value: "tenant", wantErr: true},
+		{params: map[string]string{"blockstor.cozystack.io/encryption": "tenant-key"}, mode: volume.EncryptionTenantKey},
+		{params: map[string]string{"blockstor.cozystack.io/encryption": "raw-ciphertext"}, mode: volume.EncryptionRawCiphertext},
+		{params: map[string]string{"blockstor.cozystack.io/encryption": "true"}, wantErr: true},
+		{params: map[string]string{"blockstor.cozystack.io/other": "x"}, wantErr: true},
+		// The upstream parameter keeps its upstream meaning.
+		{params: map[string]string{"linstor.csi.linbit.com/encryption": "true"}, enabled: true},
+		{params: map[string]string{"linstor.csi.linbit.com/encryption": "tenant-key"}, wantErr: true},
 	} {
-		p, err := volume.NewParameters(map[string]string{"linstor.csi.linbit.com/encryption": tc.value}, "")
+		p, err := volume.NewParameters(tc.params, "")
 		if (err != nil) != tc.wantErr {
-			t.Fatalf("%q: err = %v", tc.value, err)
+			t.Fatalf("%v: err = %v", tc.params, err)
 		}
 
 		if err == nil && (p.EncryptionMode != tc.mode || p.Encryption != tc.enabled) {
-			t.Fatalf("%q: mode = %q enabled = %v", tc.value, p.EncryptionMode, p.Encryption)
+			t.Fatalf("%v: mode = %q enabled = %v", tc.params, p.EncryptionMode, p.Encryption)
 		}
 	}
 }

@@ -105,7 +105,7 @@ func (b *fakeBackend) FindSnapsByID(_ context.Context, id string) ([]*volume.Sna
 
 func tenantKeySC(params map[string]string) *storagev1.StorageClass {
 	p := map[string]string{
-		"linstor.csi.linbit.com/encryption":               "tenant-key",
+		"blockstor.cozystack.io/encryption":               "tenant-key",
 		"linstor.csi.linbit.com/layerList":                "drbd storage",
 		"csi.storage.k8s.io/node-stage-secret-name":       "default.encryption-key",
 		"csi.storage.k8s.io/node-stage-secret-namespace":  "${pvc.namespace}",
@@ -189,6 +189,11 @@ func params(t *testing.T, kv ...string) *volume.Parameters {
 
 	m := map[string]string{}
 	for i := 0; i < len(kv); i += 2 {
+		if kv[i] == "encryption" {
+			m[volume.EncryptionModeParameter] = kv[i+1]
+			continue
+		}
+
 		m["linstor.csi.linbit.com/"+kv[i]] = kv[i+1]
 	}
 
