@@ -1404,7 +1404,7 @@ func (d *Driver) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsReques
 			SnapshotId:     snap.String(),
 			SourceVolumeId: snap.Source().String(),
 			CreationTime:   timestamppb.New(snap.CreationTime),
-			SizeBytes:      snap.SizeBytes,
+			SizeBytes:      snapshotSize(snap),
 			ReadyToUse:     snap.ReadyToUse,
 		}}
 	}
@@ -1429,7 +1429,7 @@ func (d *Driver) GetSnapshot(ctx context.Context, req *csi.GetSnapshotRequest) (
 		SnapshotId:     snaps[0].String(),
 		SourceVolumeId: snaps[0].Source().String(),
 		CreationTime:   timestamppb.New(snaps[0].CreationTime),
-		SizeBytes:      snaps[0].SizeBytes,
+		SizeBytes:      snapshotSize(snaps[0]),
 		ReadyToUse:     snaps[0].ReadyToUse,
 	}}, nil
 }
@@ -1744,7 +1744,7 @@ func AggregateGroupSnapshot(id string, snapshots ...*volume.Snapshot) *csi.Volum
 			GroupSnapshotId: groupSnapshotID,
 			CreationTime:    timestamppb.New(snap.CreationTime),
 			ReadyToUse:      snap.ReadyToUse,
-			SizeBytes:       snap.SizeBytes,
+			SizeBytes:       snapshotSize(snap),
 		})
 	}
 

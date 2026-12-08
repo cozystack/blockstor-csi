@@ -5,6 +5,7 @@ package driver
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -988,5 +989,25 @@ func TestExpandTenantKey(t *testing.T) {
 	encrypted, err = e.d.expandTenantKey(context.Background(), id, 1<<30)
 	if err != nil || !encrypted || e.host.Count("resize") != 1 {
 		t.Fatalf("encrypted = %v err = %v calls = %v", encrypted, err, e.host.Subcommands())
+	}
+}
+
+func TestSnapshotSizeIsTheUserVisibleSize(t *testing.T) {
+	const user = 2 << 30
+
+	for name, tc := range map[string]struct {
+		props map[string]string
+		size  int64
+		want  int64
+	}{
+		"tenant-key":            {props: map[string]string{PropEncryptionMode: "tenant-key", PropEncryptionReserveBytes: strconv.Itoa(luks.ReserveBytes)}, size: user + luks.ReserveBytes, want: user},
+		"tenant-key, no record": {props: map[string]string{PropEncryptionMode: "tenant-key"}, size: user + luks.ReserveBytes, want: user},
+		"plain":                 {props: map[string]string{}, size: user, want: user},
+		"not reported":          {size: user, want: user},
+	} {
+		got := snapshotSize(&volume.Snapshot{SizeBytes: tc.size, ResourceDefinitionProps: tc.props})
+		if got != tc.want {
+			t.Fatalf("%s: size = %d, want %d", name, got, tc.want)
+		}
 	}
 }

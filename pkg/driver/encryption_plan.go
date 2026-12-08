@@ -325,6 +325,18 @@ func withEncryption(resp *csi.CreateVolumeResponse, plan *encryptionPlan) *csi.C
 	return resp
 }
 
+// snapshotSize is the restore size of a snapshot: the size its source
+// reported, without the space reserved for a LUKS header. Otherwise a
+// restore of the same size as its source would be refused, and each
+// generation of snapshot and restore would grow by the reserve.
+func snapshotSize(snap *volume.Snapshot) int64 {
+	if r := reserveBytes(snap.ResourceDefinitionProps); r > 0 && snap.SizeBytes > r {
+		return snap.SizeBytes - r
+	}
+
+	return snap.SizeBytes
+}
+
 // reserveBytes is how much a volume was provisioned above its reported
 // capacity, so expansion keeps the same margin.
 func reserveBytes(props map[string]string) int64 {
