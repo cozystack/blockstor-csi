@@ -190,6 +190,7 @@ func params(t *testing.T, kv ...string) *volume.Parameters {
 	t.Helper()
 
 	m := map[string]string{}
+
 	for i := 0; i < len(kv); i += 2 {
 		if kv[i] == "encryption" {
 			m[volume.EncryptionModeParameter] = kv[i+1]

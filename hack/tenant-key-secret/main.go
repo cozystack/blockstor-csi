@@ -23,6 +23,7 @@ func main() {
 	kekID := flag.String("kek-id", "", "ID of the KEK")
 	passFile := flag.String("passphrase-file", "", "file holding the passphrase")
 	out := flag.String("out", "", "directory to write one file per Secret data key into")
+
 	flag.Parse()
 
 	if err := run(*kekFile, *kekID, *passFile, *out); err != nil {

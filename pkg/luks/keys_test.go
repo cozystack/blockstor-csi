@@ -4,6 +4,7 @@
 package luks_test
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -104,7 +105,7 @@ func TestWrapRoundTrip(t *testing.T) {
 	}
 
 	got, err := luks.Unwrap(wk, wrapped, "id-1")
-	if err != nil || string(got) != string(kek) {
+	if err != nil || !bytes.Equal(got, kek) {
 		t.Fatalf("Unwrap = %q, %v", got, err)
 	}
 
