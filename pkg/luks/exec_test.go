@@ -11,18 +11,17 @@ import (
 	"github.com/piraeusdatastore/linstor-csi/pkg/luks/lukstest"
 )
 
-func TestOSExecutorPassesStdinAndExtraFiles(t *testing.T) {
+func TestOSExecutorPassesStdinAndEnv(t *testing.T) {
 	res, err := luks.OSExecutor{Env: []string{"FOO=bar"}}.Run(context.Background(), luks.Command{
-		Name:       "sh",
-		Args:       []string{"-c", `cat; printf '|'; cat <&3; printf '|'; cat <&4; printf '|%s' "$FOO"; exit 3`},
-		Stdin:      []byte("in"),
-		ExtraFiles: [][]byte{[]byte("three"), []byte("four")},
+		Name:  "sh",
+		Args:  []string{"-c", `cat; printf '|%s' "$FOO"; exit 3`},
+		Stdin: []byte("in"),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if string(res.Stdout) != "in|three|four|bar" || res.ExitCode != 3 {
+	if string(res.Stdout) != "in|bar" || res.ExitCode != 3 {
 		t.Fatalf("stdout = %q exit = %d", res.Stdout, res.ExitCode)
 	}
 }

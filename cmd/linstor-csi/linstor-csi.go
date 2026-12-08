@@ -66,8 +66,6 @@ func main() {
 		enableConsistencyGroups   = flag.Bool("enable-consistency-groups", false, "Place PVCs sharing a linstor.csi.linbit.com/consistency-group label as separate volumes of one LINSTOR resource (requires running in Kubernetes).")
 		enableSnapshotClasses     = flag.Bool("enable-volume-snapshot-classes", true, "Enable VolumeSnapshotClass handling: reconcile VolumeSnapshotClasses and read snapshot-class parameters (requires running in Kubernetes).")
 		encryptionPlatformNS      = flag.String("encryption-platform-namespaces", "cozy-public,cozy-velero", "Comma-separated namespaces where CDI clones and Velero data movers create claims for tenant-key volumes that end up in a tenant namespace; the owning namespace is resolved from CDI and Velero objects.")
-		encryptionPBKDFMemory     = flag.Int("encryption-pbkdf-memory-kib", 262144, "Argon2id memory cost (KiB) of LUKS2 keyslots written for tenant-key volumes. 0 leaves cryptsetup's default.")
-		encryptionIterTime        = flag.Int("encryption-iter-time-ms", 0, "Argon2id time cost target (ms) of LUKS2 keyslots. 0 leaves cryptsetup's default.")
 	)
 
 	flag.Var(&volume.DefaultRemoteAccessPolicy, "default-remote-access-policy", "")
@@ -228,11 +226,7 @@ func main() {
 		Exec:               luks.OSExecutor{Env: luks.DefaultEnv},
 	}
 
-	encOpts.Manager = luks.NewManager(&luks.Cryptsetup{
-		Exec:           encOpts.Exec,
-		PBKDFMemoryKiB: *encryptionPBKDFMemory,
-		IterTimeMs:     *encryptionIterTime,
-	})
+	encOpts.Manager = luks.NewManager(&luks.Cryptsetup{Exec: encOpts.Exec})
 
 	if kubeErr == nil {
 		dyn, err := utils.DynamicClient()

@@ -31,8 +31,9 @@ import (
 const (
 	tenantKeyClass = "replicated-tenant-key"
 	rawClass       = "replicated-raw-ciphertext"
-	testSalt       = "0123456789abcdef0123456789abcdef"
 )
+
+var testKEK = []byte("0123456789abcdef0123456789abcdef")
 
 type fakeBackend struct {
 	mu      sync.Mutex
@@ -299,11 +300,11 @@ func snapshotSource(id string) *csi.VolumeContentSource {
 
 func tenantKeyProps(owner, phase, uuid string) map[string]string {
 	return map[string]string{
-		PropEncryptionMode:        "tenant-key",
-		PropEncryptionOwner:       owner,
-		PropEncryptionPhase:       phase,
-		PropEncryptionUUID:        uuid,
-		PropEncryptionKeyVersions: "k1",
+		PropEncryptionMode:  "tenant-key",
+		PropEncryptionOwner: owner,
+		PropEncryptionPhase: phase,
+		PropEncryptionUUID:  uuid,
+		PropEncryptionKEKID: "k1",
 	}
 }
 
@@ -316,7 +317,7 @@ func TestPlanCloneSameNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if plan.props[PropEncryptionPhase] != "ready" || plan.props[PropEncryptionUUID] != "u-1" || plan.props[PropEncryptionKeyVersions] != "k1" {
+	if plan.props[PropEncryptionPhase] != "ready" || plan.props[PropEncryptionUUID] != "u-1" || plan.props[PropEncryptionKEKID] != "k1" {
 		t.Fatalf("a clone must carry its source's header state: %v", plan.props)
 	}
 }
@@ -685,14 +686,14 @@ func stageReq(secrets map[string]string, fs bool) *csi.NodeStageVolumeRequest {
 }
 
 func keySecret() map[string]string {
-	return map[string]string{"passphrase": "correct horse battery staple", "salt": testSalt, "key-id": "k1"}
+	return lukstest.Secret("k1", testKEK)
 }
 
 func newNodeEnv(t *testing.T, phase luks.Phase) *testEnv {
 	t.Helper()
 
 	e := newTestEnv(t, nil)
-	e.backend.props[testVolume] = map[string]string{PropEncryptionMode: "tenant-key", PropEncryptionPhase: orUnset(string(phase)), PropEncryptionUUID: propUnset, PropEncryptionKeyVersions: propUnset}
+	e.backend.props[testVolume] = map[string]string{PropEncryptionMode: "tenant-key", PropEncryptionPhase: orUnset(string(phase)), PropEncryptionUUID: propUnset, PropEncryptionKEKID: propUnset}
 	e.backend.devices[testVolume] = testDevice
 	e.host.AddDev(testDevice, "")
 	e.host.Handlers = map[string]func(luks.Command) luks.CommandResult{
@@ -724,7 +725,7 @@ func TestStageFormatsAndMakesFilesystem(t *testing.T) {
 	}
 
 	props := e.backend.props[testVolume]
-	if props[PropEncryptionPhase] != "ready" || props[PropEncryptionUUID] == propUnset || props[PropEncryptionKeyVersions] != "k1" {
+	if props[PropEncryptionPhase] != "ready" || props[PropEncryptionUUID] == propUnset || props[PropEncryptionKEKID] != "k1" {
 		t.Fatalf("props = %v", props)
 	}
 
@@ -824,22 +825,45 @@ func TestStageOpensOnSecondAttachment(t *testing.T) {
 	d.Sig = "crypto_LUKS"
 	d.UUID = "u-1"
 
-	key, _ := luks.DeriveKey([]byte("old passphrase"), []byte(testSalt))
-	d.Slots[0] = string(key)
+	d.Key = string(testKEK)
 
-	secret := keySecret()
-	secret["passphrase.k0"] = "old passphrase"
-
-	if _, err := e.d.NodeStageVolume(context.Background(), stageReq(secret, false)); err != nil {
+	if _, err := e.d.NodeStageVolume(context.Background(), stageReq(keySecret(), false)); err != nil {
 		t.Fatal(err)
-	}
-
-	if e.host.Count("luksAddKey") != 0 {
-		t.Fatal("rotated during a live migration")
 	}
 
 	if _, ok := e.host.Mappers[luks.MapperName(testVolume)]; !ok {
 		t.Fatal("not opened on the migration target")
+	}
+}
+
+// After a key is destroyed and set again the namespace has a new KEK; a
+// volume of the old one says so instead of failing in cryptsetup.
+func TestStageRefusesAnotherKey(t *testing.T) {
+	e := newNodeEnv(t, luks.PhaseReady)
+	e.backend.props[testVolume][PropEncryptionKEKID] = "k-old"
+
+	d := e.host.Devs[testDevice]
+	d.Sig = "crypto_LUKS"
+	d.Key = "old"
+
+	_, err := e.d.NodeStageVolume(context.Background(), stageReq(keySecret(), false))
+	wantCode(t, err, codes.FailedPrecondition)
+
+	if !strings.Contains(err.Error(), "k-old") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestStageRefusesAWrongWrappingSecret(t *testing.T) {
+	e := newNodeEnv(t, luks.PhaseNew)
+	secret := keySecret()
+	secret["raw-key"] = "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA="
+
+	_, err := e.d.NodeStageVolume(context.Background(), stageReq(secret, false))
+	wantCode(t, err, codes.FailedPrecondition)
+
+	if e.host.Count("luksFormat") != 0 {
+		t.Fatal("formatted without a key")
 	}
 }
 

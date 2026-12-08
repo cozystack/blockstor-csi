@@ -9,26 +9,35 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 )
 
-// HeaderBytes is the LUKS2 header this package writes on luksFormat: two 16 KiB
-// metadata copies and 16352 KiB of keyslots, so data starts at 16 MiB. The
-// size is fixed so that the space a volume needs above its payload does not
-// depend on the cryptsetup version.
-const HeaderBytes = 16 << 20
+// HeaderBytes is where the payload starts on a volume this package formats:
+// luksFormat gets an explicit data offset, because cryptsetup aligns the
+// default one to the device and put it at 32 MiB, not after the 16 MiB of
+// metadata and keyslots, on the devices measured. Fixing it keeps the space
+// a volume needs above its payload independent of the device and of the
+// cryptsetup version.
+const HeaderBytes = 32 << 20
 
 // ReserveBytes is how much larger than requested a tenant-key volume is
-// provisioned: HeaderBytes plus headroom, so the payload is never smaller
-// than what was asked for whatever the rounding of the storage.
-const ReserveBytes = 32 << 20
+// provisioned: HeaderBytes plus 1 MiB, so that the payload is at least as
+// large as a plain volume of the same request whatever the storage rounds
+// to, and a copy of such a volume always fits.
+const ReserveBytes = HeaderBytes + 1<<20
 
 const (
 	metadataSize = "16k"
 	keyslotsSize = "16352k"
+	// dataOffsetSectors is HeaderBytes in 512-byte sectors, as --offset
+	// takes it.
+	dataOffsetSectors = HeaderBytes / 512
+	// pbkdfIterations is the minimum cryptsetup accepts for PBKDF2. The
+	// keyslot key is a random 32-byte KEK, so stretching it buys nothing and
+	// would only slow every stage down.
+	pbkdfIterations = 1000
 )
 
 // Exit codes documented in cryptsetup(8).
@@ -37,16 +46,9 @@ const (
 	exitNoDevice        = 4
 )
 
-var keySlotUnlocked = regexp.MustCompile(`(?m)^Key slot (\d+) unlocked`)
-
 // Cryptsetup wraps the cryptsetup, blkid and blockdev binaries.
 type Cryptsetup struct {
 	Exec Executor
-	// PBKDFMemoryKiB caps the Argon2id memory cost of a new keyslot. 0 leaves
-	// cryptsetup's default, which can reach 1 GiB per concurrent operation.
-	PBKDFMemoryKiB int
-	// IterTimeMs is the Argon2id time cost target. 0 leaves cryptsetup's default.
-	IterTimeMs int
 }
 
 // CommandError is a command that exited non-zero. Its message carries the
@@ -73,20 +75,6 @@ func (c *Cryptsetup) run(ctx context.Context, cmd Command, okCodes ...int) (Comm
 	}
 
 	return res, &CommandError{Name: cmd.Name, Args: cmd.Args, ExitCode: res.ExitCode, Stderr: string(res.Stderr)}
-}
-
-func (c *Cryptsetup) pbkdfArgs() []string {
-	args := []string{"--pbkdf", "argon2id"}
-
-	if c.PBKDFMemoryKiB > 0 {
-		args = append(args, "--pbkdf-memory", strconv.Itoa(c.PBKDFMemoryKiB))
-	}
-
-	if c.IterTimeMs > 0 {
-		args = append(args, "--iter-time", strconv.Itoa(c.IterTimeMs))
-	}
-
-	return args
 }
 
 // Probe returns the low-level signature type blkid finds on dev, "" when the
@@ -142,58 +130,37 @@ func (c *Cryptsetup) UUID(ctx context.Context, dev string) (string, error) {
 }
 
 // Format writes a LUKS2 header with a random volume key and one keyslot
-// unlocked by key.
+// unlocked by key, with the payload at HeaderBytes.
 func (c *Cryptsetup) Format(ctx context.Context, dev string, key []byte) error {
 	args := []string{
 		"luksFormat", "--batch-mode", "--type", "luks2",
 		"--cipher", "aes-xts-plain64", "--key-size", "512",
 		"--luks2-metadata-size", metadataSize, "--luks2-keyslots-size", keyslotsSize,
+		"--offset", strconv.Itoa(dataOffsetSectors),
+		"--pbkdf", "pbkdf2", "--hash", "sha256", "--pbkdf-force-iterations", strconv.Itoa(pbkdfIterations),
 		"--key-file", "-",
+		dev,
 	}
-	args = append(args, c.pbkdfArgs()...)
-	args = append(args, dev)
 
 	_, err := c.run(ctx, Command{Name: "cryptsetup", Args: args, Stdin: key})
 
 	return err
 }
 
-// TestKey reports which keyslot key unlocks, or ok=false when none does.
-func (c *Cryptsetup) TestKey(ctx context.Context, dev string, key []byte) (slot int, ok bool, err error) {
-	res, err := c.run(ctx, Command{
-		Name:  "cryptsetup",
-		Args:  []string{"open", "--test-passphrase", "--verbose", "--key-file", "-", dev},
-		Stdin: key,
-	}, exitWrongPassphrase)
-	if err != nil {
-		return 0, false, err
-	}
-
-	if res.ExitCode == exitWrongPassphrase {
-		return 0, false, nil
-	}
-
-	m := keySlotUnlocked.FindSubmatch(res.Stdout)
-	if m == nil {
-		return 0, false, fmt.Errorf("cryptsetup accepted the key on %s but did not name a keyslot", dev)
-	}
-
-	slot, err = strconv.Atoi(string(m[1]))
-	if err != nil {
-		return 0, false, fmt.Errorf("failed to parse keyslot: %w", err)
-	}
-
-	return slot, true, nil
-}
-
 // Open maps dev as /dev/mapper/name. The volume key goes into the dm-crypt
 // table rather than the kernel keyring, so a later resize needs no key.
+// Discards pass through, so space freed in the volume returns to thin
+// storage; whoever reads the backing device sees which blocks are free, never
+// what the others hold. A key that opens no keyslot is ErrNoKey.
 func (c *Cryptsetup) Open(ctx context.Context, dev, name string, key []byte) error {
 	_, err := c.run(ctx, Command{
 		Name:  "cryptsetup",
-		Args:  []string{"open", "--type", "luks2", "--disable-keyring", "--key-file", "-", dev, name},
+		Args:  []string{"open", "--type", "luks2", "--disable-keyring", "--allow-discards", "--key-file", "-", dev, name},
 		Stdin: key,
 	})
+	if IsWrongKey(err) {
+		return fmt.Errorf("%w: the key does not open %s", ErrNoKey, dev)
+	}
 
 	return err
 }
@@ -246,25 +213,6 @@ func (c *Cryptsetup) Status(ctx context.Context, name string) (MapperStatus, err
 // Resize grows the mapping to the current size of its backing device.
 func (c *Cryptsetup) Resize(ctx context.Context, name string) error {
 	_, err := c.run(ctx, Command{Name: "cryptsetup", Args: []string{"resize", "--batch-mode", name}})
-
-	return err
-}
-
-// AddKey adds a keyslot for newKey, authorised by existing.
-func (c *Cryptsetup) AddKey(ctx context.Context, dev string, existing, newKey []byte) error {
-	args := []string{"luksAddKey", "--batch-mode", "--key-file", ExtraFilePath(0)}
-	args = append(args, c.pbkdfArgs()...)
-	args = append(args, dev, ExtraFilePath(1))
-
-	_, err := c.run(ctx, Command{Name: "cryptsetup", Args: args, ExtraFiles: [][]byte{existing, newKey}})
-
-	return err
-}
-
-// KillSlot wipes keyslot slot. Callers check beforehand that another slot
-// still opens the volume.
-func (c *Cryptsetup) KillSlot(ctx context.Context, dev string, slot int) error {
-	_, err := c.run(ctx, Command{Name: "cryptsetup", Args: []string{"luksKillSlot", "--batch-mode", dev, strconv.Itoa(slot)}})
 
 	return err
 }

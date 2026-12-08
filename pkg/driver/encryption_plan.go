@@ -211,12 +211,12 @@ func (d *Driver) planEncryption(ctx context.Context, req *csi.CreateVolumeReques
 		mode:  mode,
 		owner: res.Namespace,
 		props: map[string]string{
-			PropEncryptionMode:        mode,
-			PropEncryptionOwner:       res.Namespace,
-			PropEncryptionPhase:       propUnset,
-			PropEncryptionUUID:        propUnset,
-			PropEncryptionKeyVersions: propUnset,
-			PropEncryptionMkfsParams:  orUnset(params.FSOpts),
+			PropEncryptionMode:       mode,
+			PropEncryptionOwner:      res.Namespace,
+			PropEncryptionPhase:      propUnset,
+			PropEncryptionUUID:       propUnset,
+			PropEncryptionKEKID:      propUnset,
+			PropEncryptionMkfsParams: orUnset(params.FSOpts),
 		},
 	}
 
@@ -242,7 +242,7 @@ func (d *Driver) planEncryption(ctx context.Context, req *csi.CreateVolumeReques
 		// It keeps the header it carries, so putting it back restores the
 		// original's identity.
 		plan.props[PropEncryptionUUID] = orUnset(fromProp(srcProps[PropEncryptionUUID]))
-		plan.props[PropEncryptionKeyVersions] = orUnset(fromProp(srcProps[PropEncryptionKeyVersions]))
+		plan.props[PropEncryptionKEKID] = orUnset(fromProp(srcProps[PropEncryptionKEKID]))
 	case srcMode != "" && srcOwner != res.Namespace:
 		return nil, keyBoundary(req, "the source is under the key of namespace %q, the new volume belongs to %q", srcOwner, res.Namespace)
 	case srcMode == volume.EncryptionTenantKey, srcMode == volume.EncryptionRawCiphertext:
@@ -254,7 +254,7 @@ func (d *Driver) planEncryption(ctx context.Context, req *csi.CreateVolumeReques
 		}
 
 		plan.props[PropEncryptionUUID] = orUnset(fromProp(srcProps[PropEncryptionUUID]))
-		plan.props[PropEncryptionKeyVersions] = orUnset(fromProp(srcProps[PropEncryptionKeyVersions]))
+		plan.props[PropEncryptionKEKID] = orUnset(fromProp(srcProps[PropEncryptionKEKID]))
 	case hasSource:
 		return nil, keyBoundary(req, "the source is a plain volume and the target class encrypts with the key of namespace %q", res.Namespace)
 	case res.Kind == resolvedVeleroDownload:

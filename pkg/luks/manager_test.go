@@ -35,35 +35,12 @@ func newEnv(t *testing.T) *env {
 	return &env{host: h, m: m, store: &lukstest.MemStore{}}
 }
 
-func secret(t *testing.T, kv ...string) *luks.Keyring {
-	t.Helper()
-
-	data := map[string]string{"salt": testSalt}
-	for i := 0; i < len(kv); i += 2 {
-		data[kv[i]] = kv[i+1]
-	}
-
-	k, err := luks.KeyringFromSecret(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	return k
+func kek(id, key string) *luks.KEK {
+	return luks.NewKEK(id, []byte(key))
 }
 
-func keyOf(t *testing.T, pass string) string {
-	t.Helper()
-
-	k, err := luks.DeriveKey([]byte(pass), []byte(testSalt))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	return string(k)
-}
-
-func (e *env) req(keys *luks.Keyring, exclusive bool) luks.Request {
-	return luks.Request{Name: testName, Device: testDev, Keys: keys, Store: e.store, Exclusive: exclusive}
+func (e *env) req(k *luks.KEK, exclusive bool) luks.Request {
+	return luks.Request{Name: testName, Device: testDev, KEK: k, Store: e.store, Exclusive: exclusive}
 }
 
 func TestOpenFormatsNewVolume(t *testing.T) {
@@ -71,12 +48,12 @@ func TestOpenFormatsNewVolume(t *testing.T) {
 	e.host.AddDev(testDev, "")
 	e.store.State = luks.State{Phase: luks.PhaseNew}
 
-	res, err := e.m.Open(context.Background(), e.req(secret(t, "passphrase", "p1", "key-id", "k1"), true))
+	res, err := e.m.Open(context.Background(), e.req(kek("k1", "p1"), true))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if res.Path != "/dev/mapper/"+testName || !res.Encrypted || res.Phase != luks.PhaseFormatted {
+	if res.Path != "/dev/mapper/"+testName || !res.Encrypted || !res.Opened || res.Phase != luks.PhaseFormatted {
 		t.Fatalf("result = %+v", res)
 	}
 
@@ -84,7 +61,7 @@ func TestOpenFormatsNewVolume(t *testing.T) {
 		t.Fatalf("phases = %v: formatting must be recorded before luksFormat", got)
 	}
 
-	if e.store.State.UUID == "" || !slices.Equal(e.store.State.KeyVersions, []string{"k1"}) {
+	if e.store.State.UUID == "" || e.store.State.KEKID != "k1" {
 		t.Fatalf("state = %+v", e.store.State)
 	}
 
@@ -107,7 +84,7 @@ func TestOpenRecordsFormattingBeforeWriting(t *testing.T) {
 	e.store.State = luks.State{Phase: luks.PhaseNew}
 	e.store.FailOn = luks.PhaseFormatting
 
-	_, err := e.m.Open(context.Background(), e.req(secret(t, "passphrase", "p1"), true))
+	_, err := e.m.Open(context.Background(), e.req(kek("k1", "p1"), true))
 	if err == nil {
 		t.Fatal("expected an error when the marker cannot be recorded")
 	}
@@ -135,7 +112,7 @@ func TestOpenRefusesToFormat(t *testing.T) {
 			e.host.AddDev(testDev, tc.sig)
 			e.store.State = luks.State{Phase: tc.phase}
 
-			_, err := e.m.Open(context.Background(), e.req(secret(t, "passphrase", "p1"), true))
+			_, err := e.m.Open(context.Background(), e.req(kek("k1", "p1"), true))
 			if !errors.Is(err, luks.ErrPrecondition) {
 				t.Fatalf("err = %v, want luks.ErrPrecondition", err)
 			}
@@ -156,7 +133,7 @@ func TestOpenFormatsAgainAfterInterruptedFormat(t *testing.T) {
 	e.host.AddDev(testDev, "")
 	e.store.State = luks.State{Phase: luks.PhaseFormatting}
 
-	if _, err := e.m.Open(context.Background(), e.req(secret(t, "passphrase", "p1"), true)); err != nil {
+	if _, err := e.m.Open(context.Background(), e.req(kek("k1", "p1"), true)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -170,7 +147,7 @@ func TestOpenNewVolumeNeedsExclusiveAccess(t *testing.T) {
 	e.host.AddDev(testDev, "")
 	e.store.State = luks.State{Phase: luks.PhaseNew}
 
-	_, err := e.m.Open(context.Background(), e.req(secret(t, "passphrase", "p1"), false))
+	_, err := e.m.Open(context.Background(), e.req(kek("k1", "p1"), false))
 	if !errors.Is(err, luks.ErrNotExclusive) {
 		t.Fatalf("err = %v", err)
 	}
@@ -184,10 +161,10 @@ func TestOpenExistingHeader(t *testing.T) {
 	e := newEnv(t)
 	d := e.host.AddDev(testDev, "crypto_LUKS")
 	d.UUID = "u-1"
-	d.Slots[0] = keyOf(t, "p1")
-	e.store.State = luks.State{Phase: luks.PhaseReady, UUID: "u-1", KeyVersions: []string{"k1"}}
+	d.Key = "p1"
+	e.store.State = luks.State{Phase: luks.PhaseReady, UUID: "u-1", KEKID: "k1"}
 
-	res, err := e.m.Open(context.Background(), e.req(secret(t, "passphrase", "p1", "key-id", "k1"), true))
+	res, err := e.m.Open(context.Background(), e.req(kek("k1", "p1"), true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,8 +173,12 @@ func TestOpenExistingHeader(t *testing.T) {
 		t.Fatalf("result = %+v", res)
 	}
 
-	if e.host.Count("luksFormat") != 0 || e.host.Count("luksKillSlot") != 0 {
-		t.Fatalf("unexpected header writes: %v", e.host.Subcommands())
+	if !slices.Equal(e.host.Subcommands(), []string{"status", "luksUUID", "open"}) {
+		t.Fatalf("unexpected cryptsetup runs: %v", e.host.Subcommands())
+	}
+
+	if len(e.store.History) != 0 {
+		t.Fatalf("an unchanged state must not be written again: %v", e.store.History)
 	}
 }
 
@@ -205,10 +186,10 @@ func TestOpenRefusesForeignUUID(t *testing.T) {
 	e := newEnv(t)
 	d := e.host.AddDev(testDev, "crypto_LUKS")
 	d.UUID = "u-other"
-	d.Slots[0] = keyOf(t, "p1")
+	d.Key = "p1"
 	e.store.State = luks.State{Phase: luks.PhaseReady, UUID: "u-1"}
 
-	_, err := e.m.Open(context.Background(), e.req(secret(t, "passphrase", "p1"), true))
+	_, err := e.m.Open(context.Background(), e.req(kek("k1", "p1"), true))
 	if !errors.Is(err, luks.ErrPrecondition) {
 		t.Fatalf("err = %v", err)
 	}
@@ -222,12 +203,73 @@ func TestOpenWithoutMatchingKey(t *testing.T) {
 	e := newEnv(t)
 	d := e.host.AddDev(testDev, "crypto_LUKS")
 	d.UUID = "u-1"
-	d.Slots[0] = keyOf(t, "something else")
+	d.Key = "something else"
 	e.store.State = luks.State{Phase: luks.PhaseReady}
 
-	_, err := e.m.Open(context.Background(), e.req(secret(t, "passphrase", "p1", "passphrase.old", "p0"), true))
+	_, err := e.m.Open(context.Background(), e.req(kek("k1", "p1"), true))
 	if !errors.Is(err, luks.ErrNoKey) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// A namespace whose key was destroyed and set again has a new KEK: a volume
+// of the old key is refused with both IDs named, before cryptsetup runs.
+func TestOpenRefusesAnotherKEK(t *testing.T) {
+	e := newEnv(t)
+	d := e.host.AddDev(testDev, "crypto_LUKS")
+	d.UUID = "u-1"
+	d.Key = "old"
+	e.store.State = luks.State{Phase: luks.PhaseReady, UUID: "u-1", KEKID: "k-old"}
+
+	_, err := e.m.Open(context.Background(), e.req(kek("k-new", "new"), true))
+	if !errors.Is(err, luks.ErrNoKey) || !strings.Contains(err.Error(), "k-old") || !strings.Contains(err.Error(), "k-new") {
+		t.Fatalf("err = %v", err)
+	}
+
+	if e.host.Count("open") != 0 {
+		t.Fatal("tried to open with a KEK the volume does not record")
+	}
+}
+
+// A copy whose state does not record a KEK yet learns it on first open.
+func TestOpenRecordsTheKEK(t *testing.T) {
+	e := newEnv(t)
+	d := e.host.AddDev(testDev, "crypto_LUKS")
+	d.UUID = "u-1"
+	d.Key = "p1"
+	e.store.State = luks.State{Phase: luks.PhaseReady}
+
+	if _, err := e.m.Open(context.Background(), e.req(kek("k1", "p1"), false)); err != nil {
+		t.Fatal(err)
+	}
+
+	if e.store.State != (luks.State{Phase: luks.PhaseReady, UUID: "u-1", KEKID: "k1"}) {
+		t.Fatalf("state = %+v", e.store.State)
+	}
+}
+
+func TestFormatArguments(t *testing.T) {
+	e := newEnv(t)
+	e.host.AddDev(testDev, "")
+	e.store.State = luks.State{Phase: luks.PhaseNew}
+
+	if _, err := e.m.Open(context.Background(), e.req(kek("k1", "p1"), true)); err != nil {
+		t.Fatal(err)
+	}
+
+	format := strings.Join(e.host.Args("luksFormat")[0], " ")
+	for _, want := range []string{"--type luks2", "--offset 65536", "--pbkdf pbkdf2", "--pbkdf-force-iterations 1000", "--key-file -"} {
+		if !strings.Contains(format, want) {
+			t.Fatalf("luksFormat %q lacks %q", format, want)
+		}
+	}
+
+	if open := strings.Join(e.host.Args("open")[0], " "); !strings.Contains(open, "--allow-discards") {
+		t.Fatalf("open %q must pass discards through", open)
+	}
+
+	if luks.HeaderBytes != 65536*512 || luks.ReserveBytes <= luks.HeaderBytes {
+		t.Fatal("the data offset and the reserve disagree")
 	}
 }
 
@@ -237,14 +279,14 @@ func TestOpenReusesMapperOnlyForItsDevice(t *testing.T) {
 	e.host.Mappers[testName] = "/dev/drbd1001"
 	e.store.State = luks.State{Phase: luks.PhaseReady}
 
-	_, err := e.m.Open(context.Background(), e.req(secret(t, "passphrase", "p1"), true))
+	_, err := e.m.Open(context.Background(), e.req(kek("k1", "p1"), true))
 	if !errors.Is(err, luks.ErrPrecondition) {
 		t.Fatalf("err = %v: a mapper over another device must be refused", err)
 	}
 
 	e.host.Mappers[testName] = testDev
 
-	res, err := e.m.Open(context.Background(), e.req(secret(t, "passphrase", "p1"), true))
+	res, err := e.m.Open(context.Background(), e.req(kek("k1", "p1"), true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,113 +296,19 @@ func TestOpenReusesMapperOnlyForItsDevice(t *testing.T) {
 	}
 }
 
-func TestRotationReplacesRetiredSlot(t *testing.T) {
+func TestKeyNeverOnCommandLine(t *testing.T) {
 	e := newEnv(t)
-	d := e.host.AddDev(testDev, "crypto_LUKS")
-	d.UUID = "u-1"
-	d.Slots[0] = keyOf(t, "old")
-	e.store.State = luks.State{Phase: luks.PhaseReady, UUID: "u-1", KeyVersions: []string{"k1"}}
+	e.host.AddDev(testDev, "")
+	e.store.State = luks.State{Phase: luks.PhaseNew}
 
-	keys := secret(t, "passphrase", "new", "key-id", "k2", "passphrase.k1", "old")
-
-	if _, err := e.m.Open(context.Background(), e.req(keys, true)); err != nil {
-		t.Fatal(err)
-	}
-
-	if len(d.Slots) != 1 {
-		t.Fatalf("slots = %d, want only the current one", len(d.Slots))
-	}
-
-	if _, found := d.SlotFor(keyOf(t, "new")); !found {
-		t.Fatal("current version has no keyslot")
-	}
-
-	if !slices.Equal(e.store.State.KeyVersions, []string{"k2"}) {
-		t.Fatalf("versions = %v", e.store.State.KeyVersions)
-	}
-}
-
-func TestRotationRemovesEveryRetiredSlot(t *testing.T) {
-	e := newEnv(t)
-	d := e.host.AddDev(testDev, "crypto_LUKS")
-	d.UUID = "u-1"
-	d.Slots[0] = keyOf(t, "new")
-	d.Slots[1] = keyOf(t, "old")
-	d.Slots[2] = keyOf(t, "older")
-	d.Slots[3] = "recovery slot nobody in the Secret knows"
-	e.store.State = luks.State{Phase: luks.PhaseReady, UUID: "u-1"}
-
-	keys := secret(t, "passphrase", "new", "key-id", "k3", "passphrase.k2", "old", "passphrase.k1", "older")
-
-	if _, err := e.m.Open(context.Background(), e.req(keys, true)); err != nil {
-		t.Fatal(err)
-	}
-
-	if len(d.Slots) != 2 {
-		t.Fatalf("slots = %v", d.Slots)
-	}
-
-	if _, found := d.SlotFor("recovery slot nobody in the Secret knows"); !found {
-		t.Fatal("a keyslot outside the Secret was removed")
-	}
-}
-
-func TestNoRotationWithoutExclusiveAccess(t *testing.T) {
-	e := newEnv(t)
-	d := e.host.AddDev(testDev, "crypto_LUKS")
-	d.UUID = "u-1"
-	d.Slots[0] = keyOf(t, "old")
-	e.store.State = luks.State{Phase: luks.PhaseReady, UUID: "u-1", KeyVersions: []string{"k1"}}
-
-	keys := secret(t, "passphrase", "new", "key-id", "k2", "passphrase.k1", "old")
-
-	if _, err := e.m.Open(context.Background(), e.req(keys, false)); err != nil {
-		t.Fatal(err)
-	}
-
-	if e.host.Count("luksAddKey") != 0 || e.host.Count("luksKillSlot") != 0 {
-		t.Fatal("header changed while another node holds the volume")
-	}
-
-	if !slices.Equal(e.store.State.KeyVersions, []string{"k1"}) {
-		t.Fatalf("versions = %v", e.store.State.KeyVersions)
-	}
-}
-
-func TestVersionsIncompleteWithoutExclusiveAccess(t *testing.T) {
-	e := newEnv(t)
-	d := e.host.AddDev(testDev, "crypto_LUKS")
-	d.UUID = "u-1"
-	d.Slots[0] = keyOf(t, "p")
-	e.store.State = luks.State{Phase: luks.PhaseReady}
-
-	if _, err := e.m.Open(context.Background(), e.req(secret(t, "passphrase", "p", "key-id", "k1"), false)); err != nil {
-		t.Fatal(err)
-	}
-
-	if !slices.Contains(e.store.State.KeyVersions, luks.VersionUnknown) {
-		t.Fatalf("versions = %v: an uninspected header must not look complete", e.store.State.KeyVersions)
-	}
-}
-
-func TestKeysNeverOnCommandLine(t *testing.T) {
-	e := newEnv(t)
-	d := e.host.AddDev(testDev, "crypto_LUKS")
-	d.UUID = "u-1"
-	d.Slots[0] = keyOf(t, "old")
-	e.store.State = luks.State{Phase: luks.PhaseReady}
-
-	keys := secret(t, "passphrase", "new", "passphrase.k1", "old")
-	if _, err := e.m.Open(context.Background(), e.req(keys, true)); err != nil {
+	if _, err := e.m.Open(context.Background(), e.req(kek("k1", "KEY-MATERIAL"), true)); err != nil {
 		t.Fatal(err)
 	}
 
 	for _, c := range e.host.Calls {
 		for _, a := range c.Args {
-			for _, v := range keys.All() {
-				if strings.Contains(a, string(v.Key())) {
-					t.Fatalf("key on the command line of %s %v", c.Name, c.Args)
-				}
+			if strings.Contains(a, "KEY-MATERIAL") {
+				t.Fatalf("key on the command line of %s %v", c.Name, c.Args)
 			}
 		}
 	}
@@ -371,7 +319,7 @@ func TestRawRestore(t *testing.T) {
 	d := e.host.AddDev(testDev, "")
 	e.store.State = luks.State{Phase: luks.PhaseRawRestore}
 
-	res, err := e.m.Open(context.Background(), e.req(secret(t, "passphrase", "p"), true))
+	res, err := e.m.Open(context.Background(), e.req(kek("k1", "p"), true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,9 +331,9 @@ func TestRawRestore(t *testing.T) {
 	// The restore wrote the source's ciphertext, header included.
 	d.Sig = "crypto_LUKS"
 	d.UUID = "u-src"
-	d.Slots[0] = keyOf(t, "p")
+	d.Key = "p"
 
-	res, err = e.m.Open(context.Background(), e.req(secret(t, "passphrase", "p"), true))
+	res, err = e.m.Open(context.Background(), e.req(kek("k1", "p"), true))
 	if err != nil {
 		t.Fatal(err)
 	}

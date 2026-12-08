@@ -7,9 +7,8 @@ package lukstest
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
-	"maps"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,10 +18,11 @@ import (
 
 // Dev is a block device as the fake binaries see it.
 type Dev struct {
-	Sig   string // blkid TYPE; "crypto_LUKS" once a header exists
-	UUID  string
-	Slots map[int]string
-	Size  int64
+	Sig  string // blkid TYPE; "crypto_LUKS" once a header exists
+	UUID string
+	// Key opens the only keyslot.
+	Key  string
+	Size int64
 }
 
 // Host implements luks.Executor with just enough of blkid, cryptsetup and
@@ -45,7 +45,7 @@ func NewHost() *Host {
 
 // AddDev adds a device carrying signature sig ("" for none).
 func (f *Host) AddDev(path, sig string) *Dev {
-	d := &Dev{Sig: sig, Slots: map[int]string{}, Size: 1 << 30}
+	d := &Dev{Sig: sig, Size: 1 << 30}
 	f.Devs[path] = d
 
 	return d
@@ -93,23 +93,20 @@ func (f *Host) newUUID() string {
 	return fmt.Sprintf("00000000-0000-0000-0000-%012d", f.uuids)
 }
 
-// SlotFor returns the keyslot key opens.
-func (d *Dev) SlotFor(key string) (int, bool) {
-	for _, s := range slices.Sorted(maps.Keys(d.Slots)) {
-		if d.Slots[s] == key {
-			return s, true
+// Args returns the arguments of every cryptsetup run of action sub.
+func (f *Host) Args(sub string) [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	var out [][]string
+
+	for _, c := range f.Calls {
+		if c.Name == "cryptsetup" && c.Args[0] == sub {
+			out = append(out, c.Args)
 		}
 	}
 
-	return 0, false
-}
-
-func (d *Dev) freeSlot() int {
-	for i := 0; ; i++ {
-		if _, used := d.Slots[i]; !used {
-			return i
-		}
-	}
+	return out
 }
 
 // Run implements luks.Executor.
@@ -173,24 +170,10 @@ func (f *Host) cryptsetup(c luks.Command) (luks.CommandResult, error) {
 		d := f.Devs[last]
 		d.Sig = "crypto_LUKS"
 		d.UUID = f.newUUID()
-		d.Slots = map[int]string{0: key}
+		d.Key = key
 
 		return ok("")
 	case "open":
-		if slices.Contains(args, "--test-passphrase") {
-			d := f.Devs[last]
-			if d == nil || d.Sig != "crypto_LUKS" {
-				return exit(1, "not a LUKS device")
-			}
-
-			slot, found := d.SlotFor(key)
-			if !found {
-				return exit(2, "No key available with this passphrase.")
-			}
-
-			return ok(fmt.Sprintf("Key slot %d unlocked.\nCommand successful.\n", slot))
-		}
-
 		dev, name := args[len(args)-2], last
 		d := f.Devs[dev]
 
@@ -198,7 +181,7 @@ func (f *Host) cryptsetup(c luks.Command) (luks.CommandResult, error) {
 			return exit(1, "not a LUKS device")
 		}
 
-		if _, found := d.SlotFor(key); !found {
+		if d.Key != key {
 			return exit(2, "No key available with this passphrase.")
 		}
 
@@ -228,30 +211,6 @@ func (f *Host) cryptsetup(c luks.Command) (luks.CommandResult, error) {
 		if _, found := f.Mappers[last]; !found {
 			return exit(4, "not active")
 		}
-
-		return ok("")
-	case "luksAddKey":
-		dev := args[len(args)-2]
-		d := f.Devs[dev]
-
-		existing, newKey := string(c.ExtraFiles[0]), string(c.ExtraFiles[1])
-		if _, found := d.SlotFor(existing); !found {
-			return exit(2, "No key available with this passphrase.")
-		}
-
-		d.Slots[d.freeSlot()] = newKey
-
-		return ok("")
-	case "luksKillSlot":
-		dev := args[len(args)-2]
-		slot, _ := strconv.Atoi(last)
-		d := f.Devs[dev]
-
-		if _, found := d.Slots[slot]; !found {
-			return exit(1, "keyslot not active")
-		}
-
-		delete(d.Slots, slot)
 
 		return ok("")
 	}
@@ -301,4 +260,29 @@ func (s *MemStore) Phases() []luks.Phase {
 	}
 
 	return out
+}
+
+// Secret returns tenant key Secret data that unwraps to kek, wrapped with a
+// raw key so tests skip Argon2id.
+func Secret(kekID string, kek []byte) map[string]string {
+	raw := []byte("0123456789abcdef0123456789abcdef")
+	salt := []byte("fedcba9876543210fedcba9876543210")
+
+	wk, err := luks.WrapKey(luks.WrapRawKey, raw, salt)
+	if err != nil {
+		panic(err)
+	}
+
+	wrapped, err := luks.Wrap(wk, kek, kekID)
+	if err != nil {
+		panic(err)
+	}
+
+	return map[string]string{
+		luks.SecretKeyKEKID:      kekID,
+		luks.SecretKeyWrappedKEK: wrapped,
+		luks.SecretKeySalt:       base64.StdEncoding.EncodeToString(salt),
+		luks.SecretKeyWrap:       luks.WrapRawKey,
+		luks.SecretKeyRawKey:     base64.StdEncoding.EncodeToString(raw),
+	}
 }

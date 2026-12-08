@@ -32,13 +32,13 @@ import (
 // answers properties with those in their key as "<redacted>", so the node
 // plugin would read every volume as not provisioned with a tenant key.
 const (
-	encryptionPropPrefix      = lc.NamespcAuxiliary + "/tenant-key.cozystack.io/"
-	PropEncryptionMode        = encryptionPropPrefix + "mode"
-	PropEncryptionOwner       = encryptionPropPrefix + "owner-namespace"
-	PropEncryptionPhase       = encryptionPropPrefix + "phase"
-	PropEncryptionUUID        = encryptionPropPrefix + "luks-uuid"
-	PropEncryptionKeyVersions = encryptionPropPrefix + "key-versions"
-	PropEncryptionMkfsParams  = encryptionPropPrefix + "mkfs-params"
+	encryptionPropPrefix     = lc.NamespcAuxiliary + "/tenant-key.cozystack.io/"
+	PropEncryptionMode       = encryptionPropPrefix + "mode"
+	PropEncryptionOwner      = encryptionPropPrefix + "owner-namespace"
+	PropEncryptionPhase      = encryptionPropPrefix + "phase"
+	PropEncryptionUUID       = encryptionPropPrefix + "luks-uuid"
+	PropEncryptionKEKID      = encryptionPropPrefix + "kek-id"
+	PropEncryptionMkfsParams = encryptionPropPrefix + "mkfs-params"
 	// PropEncryptionReserveBytes is the space provisioned above the reported
 	// capacity, for the LUKS header (or for a decrypted copy's larger source).
 	PropEncryptionReserveBytes = encryptionPropPrefix + "reserve-bytes"
@@ -222,19 +222,16 @@ func stateFromProps(props map[string]string) luks.State {
 		Phase: luks.Phase(fromProp(props[PropEncryptionPhase])),
 		UUID:  fromProp(props[PropEncryptionUUID]),
 	}
-
-	if v := fromProp(props[PropEncryptionKeyVersions]); v != "" {
-		st.KeyVersions = strings.Split(v, ",")
-	}
+	st.KEKID = fromProp(props[PropEncryptionKEKID])
 
 	return st
 }
 
 func (s *rdStateStore) Save(ctx context.Context, st luks.State) error {
 	return s.backend.SetResourceDefinitionProps(ctx, s.rd, map[string]string{
-		PropEncryptionPhase:       orUnset(string(st.Phase)),
-		PropEncryptionUUID:        orUnset(st.UUID),
-		PropEncryptionKeyVersions: orUnset(strings.Join(st.KeyVersions, ",")),
+		PropEncryptionPhase: orUnset(string(st.Phase)),
+		PropEncryptionUUID:  orUnset(st.UUID),
+		PropEncryptionKEKID: orUnset(st.KEKID),
 	})
 }
 
@@ -243,7 +240,8 @@ func luksStatusError(method, volID string, err error) error {
 
 	switch {
 	case errors.Is(err, luks.ErrPrecondition), errors.Is(err, luks.ErrNoKey),
-		errors.Is(err, luks.ErrInvalidSecret), errors.Is(err, luks.ErrNotStaged):
+		errors.Is(err, luks.ErrInvalidSecret), errors.Is(err, luks.ErrUnwrap),
+		errors.Is(err, luks.ErrNotStaged):
 		code = codes.FailedPrecondition
 	case errors.Is(err, luks.ErrInProgress), errors.Is(err, luks.ErrNotExclusive):
 		code = codes.Unavailable
@@ -317,10 +315,12 @@ func (d *Driver) stageTenantKey(ctx context.Context, req *csi.NodeStageVolumeReq
 
 	defer d.encryption.lock(volID.String())()
 
-	keys, err := luks.KeyringFromSecret(req.GetSecrets())
+	kek, err := luks.KEKFromSecret(req.GetSecrets())
 	if err != nil {
 		return nil, luksStatusError(method, req.GetVolumeId(), err)
 	}
+
+	defer kek.Wipe()
 
 	props, err := d.encryption.backend.ResourceDefinitionProps(ctx, volID.ResourceName)
 	if err != nil {
@@ -362,7 +362,7 @@ func (d *Driver) stageTenantKey(ctx context.Context, req *csi.NodeStageVolumeReq
 	res, err := d.encryption.luks.Open(ctx, luks.Request{
 		Name:      name,
 		Device:    device,
-		Keys:      keys,
+		KEK:       kek,
 		Store:     store,
 		Exclusive: exclusive,
 	})
@@ -370,10 +370,7 @@ func (d *Driver) stageTenantKey(ctx context.Context, req *csi.NodeStageVolumeReq
 		return nil, luksStatusError(method, req.GetVolumeId(), err)
 	}
 
-	log := d.log.WithFields(logrus.Fields{"volume": req.GetVolumeId(), "device": res.Path, "phase": res.Phase, "exclusive": exclusive})
-	for _, w := range res.Warnings {
-		log.Warn(w)
-	}
+	log := d.log.WithFields(logrus.Fields{"volume": req.GetVolumeId(), "device": res.Path, "phase": res.Phase, "exclusive": exclusive, "kek-id": kek.ID})
 
 	if res.Phase == luks.PhaseFormatted {
 		if mnt := req.GetVolumeCapability().GetMount(); mnt != nil {

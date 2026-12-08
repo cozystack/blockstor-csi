@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 )
@@ -42,10 +41,9 @@ type State struct {
 	Phase Phase
 	// UUID of the LUKS header, once known.
 	UUID string
-	// KeyVersions are the key IDs whose keyslots the header holds, as far as
-	// the last exclusive stage could tell. VersionUnknown means the list is
-	// incomplete.
-	KeyVersions []string
+	// KEKID is the ID of the KEK the header's keyslot opens with, once known.
+	// A copy under the same key inherits it.
+	KEKID string
 }
 
 // StateStore persists State outside the node.
@@ -58,12 +56,12 @@ var (
 	// ErrPrecondition: the device is not in a state this package will touch.
 	// Nothing was written.
 	ErrPrecondition = errors.New("failed precondition")
-	// ErrNoKey: no version in the Secret opens the header.
-	ErrNoKey = errors.New("no key version opens the volume")
+	// ErrNoKey: the KEK does not open the header.
+	ErrNoKey = errors.New("the key does not open the volume")
 	// ErrInProgress: the volume is not ready yet; retry later.
 	ErrInProgress = errors.New("in progress")
-	// ErrNotExclusive: a header change is due, but another node holds the
-	// volume open.
+	// ErrNotExclusive: the volume needs formatting, but another node holds
+	// it open.
 	ErrNotExclusive = errors.New("volume is open on another node")
 	// ErrNotStaged: no mapping exists for the volume on this node.
 	ErrNotStaged = errors.New("volume is not staged on this node")
@@ -75,10 +73,10 @@ type Request struct {
 	Name string
 	// Device is the backing block device.
 	Device string
-	Keys   *Keyring
+	KEK    *KEK
 	Store  StateStore
-	// Exclusive is true when no other node holds the device open. Format,
-	// keyslot rotation run only then.
+	// Exclusive is true when no other node holds the device open. A format
+	// runs only then.
 	Exclusive bool
 }
 
@@ -89,9 +87,9 @@ type Result struct {
 	Path      string
 	Encrypted bool
 	Phase     Phase
-	// Warnings are non-fatal problems, such as a rotation that failed after
-	// the volume was opened.
-	Warnings []string
+	// Opened is true when this call opened the mapper, false when it found
+	// it open or staged the raw device.
+	Opened bool
 }
 
 // Manager runs the state machine for the volumes of one node.
@@ -188,8 +186,8 @@ func (m *Manager) checkMapper(st MapperStatus, name, device string) error {
 	return nil
 }
 
-// Open brings the volume to a staged mapping, formatting or rotating it as
-// its recorded state demands.
+// Open brings the volume to a staged mapping, formatting it when its recorded
+// state says it is new.
 func (m *Manager) Open(ctx context.Context, req Request) (Result, error) {
 	st, err := req.Store.Load(ctx)
 	if err != nil {
@@ -243,9 +241,10 @@ func (m *Manager) format(ctx context.Context, req Request, st State) (Result, er
 		return Result{}, fmt.Errorf("failed to record that formatting started: %w", err)
 	}
 
-	cur := req.Keys.Current()
+	key := req.KEK.Key()
+	defer clear(key)
 
-	if err := m.C.Format(ctx, req.Device, cur.Key()); err != nil {
+	if err := m.C.Format(ctx, req.Device, key); err != nil {
 		return Result{}, fmt.Errorf("failed to format %s: %w", req.Device, err)
 	}
 
@@ -254,32 +253,16 @@ func (m *Manager) format(ctx context.Context, req Request, st State) (Result, er
 		return Result{}, err
 	}
 
-	st = State{Phase: PhaseFormatted, UUID: uuid, KeyVersions: []string{cur.ID}}
+	st = State{Phase: PhaseFormatted, UUID: uuid, KEKID: req.KEK.ID}
 	if err := req.Store.Save(ctx, st); err != nil {
 		return Result{}, fmt.Errorf("failed to record the new header: %w", err)
 	}
 
-	if err := m.C.Open(ctx, req.Device, req.Name, cur.Key()); err != nil {
+	if err := m.C.Open(ctx, req.Device, req.Name, key); err != nil {
 		return Result{}, fmt.Errorf("failed to open %s: %w", req.Device, err)
 	}
 
-	return Result{Path: MapperPath(req.Name), Encrypted: true, Phase: PhaseFormatted}, nil
-}
-
-// findKey returns the first version, current first, that opens dev.
-func (m *Manager) findKey(ctx context.Context, dev string, keys *Keyring) (Version, int, error) {
-	for _, v := range keys.All() {
-		slot, ok, err := m.C.TestKey(ctx, dev, v.Key())
-		if err != nil {
-			return Version{}, 0, err
-		}
-
-		if ok {
-			return v, slot, nil
-		}
-	}
-
-	return Version{}, 0, fmt.Errorf("%w: none of the %d versions in the Secret unlocks %s", ErrNoKey, len(keys.All()), dev)
+	return Result{Path: MapperPath(req.Name), Encrypted: true, Phase: PhaseFormatted, Opened: true}, nil
 }
 
 func (m *Manager) openExisting(ctx context.Context, req Request, st State) (Result, error) {
@@ -292,113 +275,30 @@ func (m *Manager) openExisting(ctx context.Context, req Request, st State) (Resu
 		return Result{}, precondition("LUKS header UUID %s on %s does not match the recorded %s", uuid, req.Device, st.UUID)
 	}
 
-	ver, slot, err := m.findKey(ctx, req.Device, req.Keys)
-	if err != nil {
-		return Result{}, err
+	if st.KEKID != "" && st.KEKID != req.KEK.ID {
+		return Result{}, fmt.Errorf("%w: the volume is under key %s, the Secret holds key %s", ErrNoKey, st.KEKID, req.KEK.ID)
 	}
 
-	if err := m.C.Open(ctx, req.Device, req.Name, ver.Key()); err != nil {
+	key := req.KEK.Key()
+	defer clear(key)
+
+	if err := m.C.Open(ctx, req.Device, req.Name, key); err != nil {
 		return Result{}, fmt.Errorf("failed to open %s: %w", req.Device, err)
 	}
 
-	res := Result{Path: MapperPath(req.Name), Encrypted: true}
-
-	next := State{UUID: uuid, KeyVersions: st.KeyVersions}
-
-	switch st.Phase {
-	case PhaseFormatting, PhaseFormatted:
+	next := State{Phase: PhaseReady, UUID: uuid, KEKID: req.KEK.ID}
+	if st.Phase == PhaseFormatting || st.Phase == PhaseFormatted {
 		// The header was written but the payload may have no filesystem yet.
 		next.Phase = PhaseFormatted
-	default:
-		next.Phase = PhaseReady
 	}
 
-	if req.Exclusive {
-		versions, err := m.rotate(ctx, req, ver, slot)
-		if err != nil {
-			res.Warnings = append(res.Warnings, fmt.Sprintf("keyslot rotation failed, the volume stays on version %s: %v", ver.ID, err))
-			next.KeyVersions = mergeVersions(st.KeyVersions, ver.ID)
-		} else {
-			next.KeyVersions = versions
-		}
-	} else {
-		next.KeyVersions = mergeVersions(st.KeyVersions, ver.ID)
-	}
-
-	if err := req.Store.Save(ctx, next); err != nil {
-		return Result{}, fmt.Errorf("failed to record volume state: %w", err)
-	}
-
-	res.Phase = next.Phase
-
-	return res, nil
-}
-
-// mergeVersions adds id to a list recorded earlier. Without exclusive access
-// the other slots cannot be inspected, so a list that was empty becomes
-// incomplete rather than claiming id is the only version.
-func mergeVersions(prev []string, id string) []string {
-	out := slices.Clone(prev)
-	if len(out) == 0 {
-		out = append(out, VersionUnknown)
-	}
-
-	if !slices.Contains(out, id) {
-		out = append(out, id)
-	}
-
-	slices.Sort(out)
-
-	return slices.Compact(out)
-}
-
-// rotate leaves exactly one keyslot of the versions in the Secret: the
-// current one. Keyslots no version in the Secret opens are left alone.
-func (m *Manager) rotate(ctx context.Context, req Request, opened Version, openedSlot int) ([]string, error) {
-	cur := req.Keys.Current()
-	curSlot := openedSlot
-
-	if !opened.Current {
-		if err := m.C.AddKey(ctx, req.Device, opened.Key(), cur.Key()); err != nil {
-			return nil, fmt.Errorf("failed to add a keyslot for the current version: %w", err)
-		}
-
-		slot, ok, err := m.C.TestKey(ctx, req.Device, cur.Key())
-		if err != nil {
-			return nil, err
-		}
-
-		if !ok {
-			return nil, errors.New("the keyslot just added does not unlock the volume")
-		}
-
-		curSlot = slot
-
-		if err := m.C.KillSlot(ctx, req.Device, openedSlot); err != nil {
-			return nil, fmt.Errorf("failed to remove keyslot %d of version %s: %w", openedSlot, opened.ID, err)
+	if next != st {
+		if err := req.Store.Save(ctx, next); err != nil {
+			return Result{}, fmt.Errorf("failed to record volume state: %w", err)
 		}
 	}
 
-	for _, r := range req.Keys.Retired() {
-		if !opened.Current && r.ID == opened.ID {
-			continue
-		}
-
-		slot, ok, err := m.C.TestKey(ctx, req.Device, r.Key())
-		if err != nil {
-			return nil, err
-		}
-
-		if !ok || slot == curSlot {
-			continue
-		}
-
-		if err := m.C.KillSlot(ctx, req.Device, slot); err != nil {
-			return nil, fmt.Errorf("failed to remove keyslot %d of version %s: %w", slot, r.ID, err)
-		}
-	}
-
-	return []string{cur.ID}, nil
+	return Result{Path: MapperPath(req.Name), Encrypted: true, Phase: next.Phase, Opened: true}, nil
 }
 
 // MarkReady records that the payload of a PhaseFormatted volume is complete.
