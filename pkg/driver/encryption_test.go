@@ -1074,3 +1074,15 @@ func TestRawCiphertextIsPublishedReadOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestKeyBoundaryNamesTheSourceKey(t *testing.T) {
+	e := newTestEnv(t, []runtime.Object{tenantKeySC(nil), pvc("tenant-a", "copy", tenantKeyClass)})
+	e.backend.props["pvc-src"] = tenantKeyProps("tenant-b", "ready", "u-1")
+
+	_, err := e.d.planEncryption(context.Background(), createReq("tenant-a", "copy", volumeSource("pvc-src")), params(t, "encryption", "tenant-key"), "", false)
+	wantCode(t, err, codes.InvalidArgument)
+
+	if !strings.Contains(err.Error(), `namespace "tenant-b" (key k1)`) {
+		t.Fatalf("err = %v", err)
+	}
+}

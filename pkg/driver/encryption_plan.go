@@ -137,6 +137,20 @@ func keyBoundary(req *csi.CreateVolumeRequest, format string, args ...any) error
 	return status.Errorf(codes.InvalidArgument, "CreateVolume failed for %s: %s; a block clone or restore cannot cross keys: %s", req.GetName(), fmt.Sprintf(format, args...), hint)
 }
 
+// sourceKey names the key a source is under: its owner namespace, and the ID
+// of the KEK once a stage recorded it. The KEK of the target is not known
+// here (only kubelet reads key Secrets), so a copy within one namespace
+// inherits the source's KEK ID and the node refuses it if the namespace's
+// key has been replaced since.
+func sourceKey(props map[string]string) string {
+	desc := fmt.Sprintf("the key of namespace %q", props[PropEncryptionOwner])
+	if id := fromProp(props[PropEncryptionKEKID]); id != "" {
+		desc += " (key " + id + ")"
+	}
+
+	return desc
+}
+
 // planEncryption validates a request against the class and its content
 // source and decides the volume's initial encryption state. It returns nil
 // for a plain volume.
@@ -164,10 +178,11 @@ func (d *Driver) planEncryption(ctx context.Context, req *csi.CreateVolumeReques
 
 	srcMode := srcProps[PropEncryptionMode]
 	srcOwner := srcProps[PropEncryptionOwner]
+	srcKey := sourceKey(srcProps)
 
 	if mode == "" {
 		if srcMode != "" {
-			return nil, keyBoundary(req, "the source is a %s volume of namespace %q and the target class is plain", srcMode, srcOwner)
+			return nil, keyBoundary(req, "the source is a %s volume under %s and the target class is plain", srcMode, srcKey)
 		}
 
 		return nil, nil
@@ -232,7 +247,7 @@ func (d *Driver) planEncryption(ctx context.Context, req *csi.CreateVolumeReques
 		// Never opened, never formatted: a block copy of an encrypted volume
 		// under the same owner.
 		if srcMode != "" && srcOwner != res.Namespace {
-			return nil, keyBoundary(req, "the source is under the key of namespace %q, the copy belongs to %q", srcOwner, res.Namespace)
+			return nil, keyBoundary(req, "the source is under %s, the copy belongs to namespace %q", srcKey, res.Namespace)
 		}
 
 		if hasSource && srcMode == "" {
@@ -244,7 +259,7 @@ func (d *Driver) planEncryption(ctx context.Context, req *csi.CreateVolumeReques
 		plan.props[PropEncryptionUUID] = orUnset(fromProp(srcProps[PropEncryptionUUID]))
 		plan.props[PropEncryptionKEKID] = orUnset(fromProp(srcProps[PropEncryptionKEKID]))
 	case srcMode != "" && srcOwner != res.Namespace:
-		return nil, keyBoundary(req, "the source is under the key of namespace %q, the new volume belongs to %q", srcOwner, res.Namespace)
+		return nil, keyBoundary(req, "the source is under %s, the new volume belongs to namespace %q", srcKey, res.Namespace)
 	case srcMode == volume.EncryptionTenantKey, srcMode == volume.EncryptionRawCiphertext:
 		// The copy carries the source's header: same key, same state. A
 		// ciphertext copy put back carries the original's.
