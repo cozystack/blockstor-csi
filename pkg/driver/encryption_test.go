@@ -258,6 +258,19 @@ func TestPlanNewTenantKeyVolume(t *testing.T) {
 	}
 }
 
+func TestPlanTenantKeyWithoutDRBD(t *testing.T) {
+	e := newTestEnv(t, []runtime.Object{tenantKeySC(nil), pvc("tenant-a", "data", tenantKeyClass)})
+
+	plan, err := e.d.planEncryption(context.Background(), createReq("tenant-a", "data", nil), params(t, "encryption", "tenant-key", "layerList", "storage"), "ext4", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if plan.mode != "tenant-key" || plan.reserveBytes != luks.ReserveBytes {
+		t.Fatalf("plan = %+v", plan)
+	}
+}
+
 func TestPlanRejectsBadClasses(t *testing.T) {
 	for name, tc := range map[string]struct {
 		sc     map[string]string
@@ -827,6 +840,38 @@ func TestStageWaitsForExclusiveAccess(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A class without DRBD stages LUKS straight above the storage-layer device;
+// drbdsetup is never asked about it.
+func TestStageWithoutDRBD(t *testing.T) {
+	const zvol = "/dev/zvol/data/pvc-1_00000"
+
+	e := newNodeEnv(t, luks.PhaseNew)
+	e.host.AddDev(zvol, "")
+	e.host.Handlers["drbdsetup"] = func(luks.Command) luks.CommandResult {
+		t.Fatal("drbdsetup ran for a volume without DRBD")
+		return luks.CommandResult{}
+	}
+
+	req := stageReq(keySecret(), true)
+	req.PublishContext = (&PublishContext{DevicePath: zvol}).ToMap()
+
+	if _, err := e.d.NodeStageVolume(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+
+	if e.host.Mappers[luks.MapperName(testVolume)] != zvol {
+		t.Fatalf("mappers = %v", e.host.Mappers)
+	}
+
+	e.backend.inUse[testVolume] = true
+	delete(e.host.Mappers, luks.MapperName(testVolume))
+	e.host.Devs[zvol] = &lukstest.Dev{Size: 1 << 30}
+	e.backend.props[testVolume][PropEncryptionPhase] = "new"
+
+	_, err := e.d.NodeStageVolume(context.Background(), req)
+	wantCode(t, err, codes.Unavailable)
 }
 
 func TestStageOpensOnSecondAttachment(t *testing.T) {

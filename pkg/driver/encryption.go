@@ -277,13 +277,14 @@ func (d *Driver) devicePath(ctx context.Context, volID volume.ID, publishContext
 
 // exclusive decides whether this node may change the header: no peer is
 // Primary as DRBD sees it, no other node is InUse as LINSTOR sees it, and
-// dual-primary is not enabled on the resource definition.
-func (d *Driver) exclusive(ctx context.Context, rd string, props map[string]string) (bool, error) {
+// dual-primary is not enabled on the resource definition. A volume without
+// DRBD (layer list "storage") has only the LINSTOR check.
+func (d *Driver) exclusive(ctx context.Context, rd, device string, props map[string]string) (bool, error) {
 	if props[lc.NamespcDrbdOptions+"/Net/allow-two-primaries"] == "yes" {
 		return false, nil
 	}
 
-	if d.encryption.peerPrimary != nil {
+	if d.encryption.peerPrimary != nil && isDRBDDevice(device) {
 		peer, err := d.encryption.peerPrimary(ctx, rd)
 		if err != nil {
 			d.log.WithError(err).WithField("resource", rd).Debug("cannot read DRBD peer roles, relying on LINSTOR")
@@ -300,7 +301,14 @@ func (d *Driver) exclusive(ctx context.Context, rd string, props map[string]stri
 	return !inUse, nil
 }
 
-// stageTenantKey opens LUKS above the DRBD device (design §5.2).
+// isDRBDDevice tells a DRBD device from the storage-layer device a class
+// without DRBD hands out (a zvol, an LV).
+func isDRBDDevice(path string) bool {
+	return strings.HasPrefix(path, "/dev/drbd")
+}
+
+// stageTenantKey opens LUKS above the volume's device: DRBD, or the storage
+// layer itself for a class without DRBD.
 func (d *Driver) stageTenantKey(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
 	const method = "NodeStageVolume"
 
@@ -336,7 +344,7 @@ func (d *Driver) stageTenantKey(ctx context.Context, req *csi.NodeStageVolumeReq
 		return nil, err
 	}
 
-	exclusive, err := d.exclusive(ctx, volID.ResourceName, props)
+	exclusive, err := d.exclusive(ctx, volID.ResourceName, device, props)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "%s failed for %s: %v", method, req.GetVolumeId(), err)
 	}
@@ -495,7 +503,7 @@ func (d *Driver) tenantKeyPublishSource(ctx context.Context, volID volume.ID, de
 	return "", status.Errorf(codes.FailedPrecondition, "%s failed for %s: the tenant-key volume is not open on this node; NodeStageVolume has to open it first", method, volID)
 }
 
-// expandTenantKey grows the mapper once the DRBD device grew. It reports
+// expandTenantKey grows the mapper once the backing device grew. It reports
 // whether the volume is a mapped tenant-key volume at all.
 func (d *Driver) expandTenantKey(ctx context.Context, volID volume.ID, requiredBytes int64) (bool, error) {
 	if d.encryption == nil || d.encryption.luks == nil {
