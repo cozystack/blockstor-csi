@@ -375,9 +375,10 @@ func TestClose(t *testing.T) {
 	e := newEnv(t)
 	e.host.Mappers[testName] = testDev
 
-	for range 2 {
-		if err := e.m.Close(context.Background(), testName); err != nil {
-			t.Fatal(err)
+	for i, want := range []bool{true, false} {
+		closed, err := e.m.Close(context.Background(), testName)
+		if err != nil || closed != want {
+			t.Fatalf("close %d: closed = %v, err = %v", i, closed, err)
 		}
 	}
 

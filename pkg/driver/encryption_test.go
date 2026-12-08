@@ -135,6 +135,7 @@ type testEnv struct {
 	d       *Driver
 	backend *fakeBackend
 	host    *lukstest.Host
+	kube    *kubefake.Clientset
 }
 
 func newTestEnv(t *testing.T, kubeObjs []runtime.Object, dynObjs ...runtime.Object) *testEnv {
@@ -170,7 +171,7 @@ func newTestEnv(t *testing.T, kubeObjs []runtime.Object, dynObjs ...runtime.Obje
 		},
 	}
 
-	return &testEnv{d: d, backend: backend, host: host}
+	return &testEnv{d: d, backend: backend, host: host, kube: kube}
 }
 
 func createReq(ns, name string, src *csi.VolumeContentSource) *csi.CreateVolumeRequest {
@@ -697,7 +698,12 @@ func keySecret() map[string]string {
 func newNodeEnv(t *testing.T, phase luks.Phase) *testEnv {
 	t.Helper()
 
-	e := newTestEnv(t, nil)
+	pv := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: testVolume},
+		Spec:       corev1.PersistentVolumeSpec{ClaimRef: &corev1.ObjectReference{Namespace: "tenant-a", Name: "data", UID: "uid-data"}},
+	}
+
+	e := newTestEnv(t, []runtime.Object{pv})
 	e.backend.props[testVolume] = map[string]string{PropEncryptionMode: "tenant-key", PropEncryptionPhase: orUnset(string(phase)), PropEncryptionUUID: propUnset, PropEncryptionKEKID: propUnset}
 	e.backend.devices[testVolume] = testDevice
 	e.host.AddDev(testDevice, "")
@@ -869,6 +875,57 @@ func TestStageRefusesAWrongWrappingSecret(t *testing.T) {
 
 	if e.host.Count("luksFormat") != 0 {
 		t.Fatal("formatted without a key")
+	}
+}
+
+func (e *testEnv) events(t *testing.T) []corev1.Event {
+	t.Helper()
+
+	list, err := e.kube.CoreV1().Events("tenant-a").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return list.Items
+}
+
+func TestStageAndUnstageRecordEvents(t *testing.T) {
+	e := newNodeEnv(t, luks.PhaseNew)
+
+	for range 2 {
+		if _, err := e.d.NodeStageVolume(context.Background(), stageReq(keySecret(), false)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	evs := e.events(t)
+	if len(evs) != 1 || evs[0].Reason != EventTenantKeyVolumeOpened || evs[0].InvolvedObject.Name != "data" || evs[0].InvolvedObject.UID != "uid-data" {
+		t.Fatalf("events after two stages = %+v, want one open on the claim", evs)
+	}
+
+	if !strings.Contains(evs[0].Message, "node-a") || !strings.Contains(evs[0].Message, "k1") || strings.Contains(evs[0].Message, string(testKEK)) {
+		t.Fatalf("message = %q", evs[0].Message)
+	}
+
+	for range 2 {
+		if _, err := e.d.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{VolumeId: testVolume, StagingTargetPath: "/staging"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	evs = e.events(t)
+	if len(evs) != 2 || evs[1].Reason != EventTenantKeyVolumeClosed || !strings.Contains(evs[1].Message, "k1") {
+		t.Fatalf("events after two unstages = %+v, want one close", evs)
+	}
+}
+
+// Without a PV, or without a client at all, staging goes on.
+func TestStageWithoutEventsStillOpens(t *testing.T) {
+	e := newNodeEnv(t, luks.PhaseNew)
+	e.d.encryption.kube = nil
+
+	if _, err := e.d.NodeStageVolume(context.Background(), stageReq(keySecret(), false)); err != nil {
+		t.Fatal(err)
 	}
 }
 

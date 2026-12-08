@@ -317,18 +317,19 @@ func (m *Manager) MarkReady(ctx context.Context, store StateStore) error {
 	return store.Save(ctx, st)
 }
 
-// Close removes the mapping of a volume, if there is one.
-func (m *Manager) Close(ctx context.Context, name string) error {
+// Close removes the mapping of a volume, if there is one, and reports
+// whether there was.
+func (m *Manager) Close(ctx context.Context, name string) (bool, error) {
 	st, err := m.C.Status(ctx, name)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	if !st.Active {
-		return nil
+		return false, nil
 	}
 
-	return m.C.Close(ctx, name)
+	return true, m.C.Close(ctx, name)
 }
 
 // Resize grows the mapping after its backing device grew. minDeviceBytes is

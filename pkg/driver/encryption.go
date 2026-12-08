@@ -372,6 +372,10 @@ func (d *Driver) stageTenantKey(ctx context.Context, req *csi.NodeStageVolumeReq
 
 	log := d.log.WithFields(logrus.Fields{"volume": req.GetVolumeId(), "device": res.Path, "phase": res.Phase, "exclusive": exclusive, "kek-id": kek.ID})
 
+	if res.Opened {
+		d.tenantKeyEvent(ctx, volID, EventTenantKeyVolumeOpened, fmt.Sprintf("Opened on node %s with key %s", d.nodeID, kek.ID))
+	}
+
 	if res.Phase == luks.PhaseFormatted {
 		if mnt := req.GetVolumeCapability().GetMount(); mnt != nil {
 			if err := d.makeFilesystem(ctx, res.Path, mnt.GetFsType(), fromProp(props[PropEncryptionMkfsParams])); err != nil {
@@ -438,8 +442,20 @@ func (d *Driver) unstageTenantKey(ctx context.Context, volID volume.ID) error {
 
 	defer d.encryption.lock(volID.String())()
 
-	if err := d.encryption.luks.Close(ctx, luks.MapperName(volID.String())); err != nil {
+	closed, err := d.encryption.luks.Close(ctx, luks.MapperName(volID.String()))
+	if err != nil {
 		return status.Errorf(codes.Internal, "NodeUnstageVolume failed for %s: %v", volID, err)
+	}
+
+	if closed {
+		msg := "Closed on node " + d.nodeID
+		if props, err := d.encryption.backend.ResourceDefinitionProps(ctx, volID.ResourceName); err == nil {
+			if id := fromProp(props[PropEncryptionKEKID]); id != "" {
+				msg += " (key " + id + ")"
+			}
+		}
+
+		d.tenantKeyEvent(ctx, volID, EventTenantKeyVolumeClosed, msg)
 	}
 
 	return nil
