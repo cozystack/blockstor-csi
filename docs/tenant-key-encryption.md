@@ -136,7 +136,7 @@ Backups:
 
 - Image: `ghcr.io/cozystack/blockstor-csi`, with cryptsetup, blkid and drbdsetup. Patched provisioner: `ghcr.io/cozystack/blockstor-csi-provisioner`.
 - Controller RBAC in addition to linstor-csi's is in [`deploy/tenant-key/rbac.yaml`](../deploy/tenant-key/rbac.yaml): `get` on PVCs, StorageClasses, `volumeclonesources.cdi.kubevirt.io`, `datauploads.velero.io` and `datadownloads.velero.io`. No Secret access.
-- The node plugin needs `/run/cryptsetup` writable (hostPath), and for the events a ServiceAccount token with the node rules in the same file: `get` on PersistentVolumes, `create` and `patch` on events.
+- The node plugin needs `/run/cryptsetup` writable (hostPath), and for the events a ServiceAccount token with the node rules in the same file: `get` on PersistentVolumes, `create` and `patch` on events. With a token the plugin also starts the controller's watchers (RWX block validation, VolumeSnapshotClass handling) unless the node runs with `--disable-rwx-block-validation --enable-volume-snapshot-classes=false`; a node never uses them, so pass both flags and the rules above are complete. Without the flags it also needs `list` and `watch` on PersistentVolumes and VolumeSnapshotClasses. Either way it never waits for those caches to start: RWX block validation refuses an attachment until its cache has synced, so the attacher retries.
 - Rolling back to linstor-csi once a tenant-key volume exists is not supported: linstor-csi would publish the LUKS device itself.
 
 ## Testing

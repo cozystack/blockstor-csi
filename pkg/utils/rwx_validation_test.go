@@ -20,14 +20,19 @@ package utils
 
 import (
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 
 	"github.com/piraeusdatastore/linstor-csi/pkg/linstor"
 )
@@ -234,6 +239,7 @@ func newValidator(t *testing.T, objects ...runtime.Object) *RWXBlockValidator {
 
 	validator, err := NewRWXBlockValidator(t.Context(), client, 0, logger)
 	require.NoError(t, err)
+	require.True(t, cache.WaitForCacheSync(t.Context().Done(), validator.hasSynced))
 
 	return validator
 }
@@ -321,4 +327,29 @@ func createHotplugDiskPod(name, namespace, pvcName, ownerPodName string, phase c
 	}
 
 	return pod
+}
+
+// A plugin that may not list PersistentVolumes still starts at once; it only
+// refuses to validate until the cache syncs.
+func TestValidatorDoesNotBlockWithoutPVAccess(t *testing.T) {
+	client := fake.NewClientset()
+	client.PrependReactor("list", "persistentvolumes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "persistentvolumes"}, "", nil)
+	})
+
+	done := make(chan *RWXBlockValidator, 1)
+
+	go func() {
+		v, err := NewRWXBlockValidator(t.Context(), client, 0, logrus.NewEntry(logrus.New()))
+		require.NoError(t, err)
+		done <- v
+	}()
+
+	select {
+	case v := <-done:
+		_, err := v.ValidateAttachment(t.Context(), "pvc-1")
+		require.ErrorContains(t, err, "has not synced")
+	case <-time.After(5 * time.Second):
+		t.Fatal("NewRWXBlockValidator blocked on a cache it cannot fill")
+	}
 }

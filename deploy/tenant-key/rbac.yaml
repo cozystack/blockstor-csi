@@ -23,6 +23,13 @@ rules:
 # What the CSI node pod needs to record TenantKeyVolumeOpened and
 # TenantKeyVolumeClosed events on the claim. The pod needs a ServiceAccount
 # token for it; without one the plugin only logs them.
+#
+# With a token the plugin also starts the controller-side watchers unless
+# told not to. A node never uses them, so run it with
+#   --disable-rwx-block-validation --enable-volume-snapshot-classes=false
+# and these rules are all it needs. Without the flags it also wants list and
+# watch on persistentvolumes and volumesnapshotclasses.snapshot.storage.k8s.io;
+# it starts either way, the watchers just keep retrying.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
