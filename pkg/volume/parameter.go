@@ -91,6 +91,9 @@ type Parameters struct {
 	Disklessonremaining bool
 	// Encrypt volumes if true.
 	Encryption bool
+	// EncryptionMode is the node-side encryption EncryptionModeParameter
+	// asks for: EncryptionTenantKey, EncryptionRawCiphertext or "".
+	EncryptionMode string
 	// AllowRemoteVolumeAccess if true, volumes may be accessed over the network.
 	AllowRemoteVolumeAccess RemoteAccessPolicy
 	// LayerList is a list that corresponds to the `linstor resource create`
@@ -128,6 +131,24 @@ type Parameters struct {
 }
 
 const DefaultDisklessStoragePoolName = "DfltDisklessStorPool"
+
+// EncryptionModeParameter selects node-side encryption. It lives outside
+// this driver's parameter namespace, which other tools parse with the upstream
+// rules: the piraeus-operator admission webhook reads
+// linstor.csi.linbit.com/encryption as a boolean and refuses any other value.
+const (
+	EncryptionParameterNamespace = "blockstor.cozystack.io"
+	EncryptionModeParameter      = EncryptionParameterNamespace + "/encryption"
+)
+
+const (
+	// EncryptionTenantKey opens LUKS above the storage device in the node
+	// plugin, with the key kubelet delivers as the node-stage Secret.
+	EncryptionTenantKey = "tenant-key"
+	// EncryptionRawCiphertext stages a copy of a tenant-key volume without
+	// opening LUKS, for backups that keep the ciphertext.
+	EncryptionRawCiphertext = "raw-ciphertext"
+)
 
 // DefaultRemoteAccessPolicy is the access policy used by default when none is specified.
 var DefaultRemoteAccessPolicy = RemoteAccessPolicyAnywhere
@@ -179,6 +200,19 @@ func NewParameters(params map[string]string, topologyPrefix string) (Parameters,
 		case linstor.PropertyNamespace:
 			k = k[len(linstor.PropertyNamespace)+1:]
 			p.Properties[k] = v
+
+			continue
+		case EncryptionParameterNamespace:
+			if rawkey != "encryption" {
+				return p, fmt.Errorf("invalid parameter: unknown key %q", k)
+			}
+
+			switch v {
+			case EncryptionTenantKey, EncryptionRawCiphertext:
+				p.EncryptionMode = v
+			default:
+				return p, fmt.Errorf("invalid %s %q: want %q or %q", EncryptionModeParameter, v, EncryptionTenantKey, EncryptionRawCiphertext)
+			}
 
 			continue
 		case linstor.ParameterNamespace, "":

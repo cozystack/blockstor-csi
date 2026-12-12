@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"io/ioutil"
+	"maps"
 	"net"
 	"net/url"
 	"os"
@@ -77,6 +78,8 @@ type Driver struct {
 	rwxBlockValidator *utils.RWXBlockValidator
 	// consistencyGroupClient, when set, places PVCs sharing a consistency-group label as volume numbers of one resource.
 	consistencyGroupClient kubernetes.Interface
+	// encryption, when set, enables tenant-key volumes (encryption.go).
+	encryption *encryption
 
 	// Embed for forward compatibility.
 	csi.UnimplementedIdentityServer
@@ -302,6 +305,15 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 		}
 	}
 
+	if req.GetVolumeContext()[VolumeContextEncryption] == volume.EncryptionTenantKey {
+		source, err := d.tenantKeyPublishSource(ctx, volId, publishCtx.DevicePath)
+		if err != nil {
+			return nil, err
+		}
+
+		publishCtx.DevicePath = source
+	}
+
 	if block := req.GetVolumeCapability().GetBlock(); block != nil {
 		volCtx.MountOptions = []string{"bind"}
 	}
@@ -327,7 +339,7 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 		volCtx.MountOptions = append(volCtx.MountOptions, "nouuid")
 	}
 
-	ro := req.GetReadonly() || req.GetVolumeCapability().GetAccessMode().GetMode() == csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY
+	ro := publishReadOnly(req)
 
 	err = d.linstorClient.Mount(ctx, publishCtx.DevicePath, req.GetTargetPath(), fsType, ro, volCtx.MountOptions)
 	if err != nil {
@@ -426,6 +438,14 @@ func (d *Driver) NodeGetCapabilities(context.Context, *csi.NodeGetCapabilitiesRe
 				Type: &csi.NodeServiceCapability_Rpc{
 					Rpc: &csi.NodeServiceCapability_RPC{
 						Type: csi.NodeServiceCapability_RPC_EXPAND_VOLUME,
+					},
+				},
+			},
+			// Staging opens LUKS for tenant-key volumes; it is a no-op for the rest.
+			{
+				Type: &csi.NodeServiceCapability_Rpc{
+					Rpc: &csi.NodeServiceCapability_RPC{
+						Type: csi.NodeServiceCapability_RPC_STAGE_UNSTAGE_VOLUME,
 					},
 				},
 			},
@@ -547,6 +567,11 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	pvcName := req.GetParameters()[ParameterCsiPvcName]
 	pvcNamespace := req.GetParameters()[ParameterCsiPvcNamespace]
 
+	enc, err := d.planEncryption(ctx, req, &params, fsType, nfsExport)
+	if err != nil {
+		return nil, err
+	}
+
 	// Consistency-group members follow a dedicated create path; unlabeled volumes take the ordinary one below.
 	group, err := d.consistencyGroupForPVC(ctx, req)
 	if err != nil {
@@ -554,7 +579,25 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 	}
 
 	if group != "" {
+		if enc != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "CreateVolume failed for %s: encrypted volumes cannot join a consistency group", req.GetName())
+		}
+
 		return d.createConsistencyGroupVolume(ctx, req, &params, fsType, nfsExport, requiredBytes, pvcNamespace, group)
+	}
+
+	// The LUKS header comes on top of what was asked for; the volume reports
+	// and exposes exactly the request. LINSTOR must not create a filesystem:
+	// it would land below LUKS, in plaintext.
+	volumeFsType := fsType
+
+	if enc != nil {
+		if enc.mode == volume.EncryptionTenantKey {
+			enc.props[PropEncryptionSizeBytes] = strconv.FormatInt(volumeBytes[0], 10)
+		}
+
+		volumeBytes[0] += enc.reserveBytes
+		volumeFsType = ""
 	}
 
 	pvcNamespaceToUse := ""
@@ -584,6 +627,11 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 
 	if existingVolume != nil && strings.HasPrefix(existingVolume.Properties[linstor.PropertyProvisioningCompletedBy], "linstor-csi") {
 		log.WithField("existingVolume", existingVolume).Info("volume already present")
+
+		if enc != nil && fromProp(existingVolume.Properties[PropEncryptionMode]) != enc.mode {
+			return nil, status.Errorf(codes.AlreadyExists, "CreateVolume failed for %s: volume already present with encryption %q, wanted %q",
+				volId, existingVolume.Properties[PropEncryptionMode], enc.mode)
+		}
 
 		for vnr, size := range volumeBytes {
 			if existingVolume.DeviceBytes[vnr] != size {
@@ -622,7 +670,7 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 			volCtx[NfsExport] = export.String()
 		}
 
-		return &csi.CreateVolumeResponse{
+		return withEncryption(&csi.CreateVolumeResponse{
 			Volume: &csi.Volume{
 				VolumeId:           existingVolume.String(),
 				CapacityBytes:      existingVolume.Size(),
@@ -630,7 +678,7 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 				AccessibleTopology: topos,
 				VolumeContext:      volCtx,
 			},
-		}, nil
+		}, enc), nil
 	}
 
 	volumeProperties := map[string]string{
@@ -651,19 +699,28 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		volumeProperties[lc.NamespcAuxiliary+"/"+k] = v
 	}
 
-	return d.createNewVolume(
+	if enc != nil {
+		maps.Copy(volumeProperties, enc.props)
+	}
+
+	resp, err := d.createNewVolume(
 		ctx,
 		&volume.Info{
 			ID:            volume.ID{ResourceName: volId, VolumeNumber: 0},
 			DeviceBytes:   volumeBytes,
 			ResourceGroup: params.ResourceGroup,
-			FsType:        fsType,
+			FsType:        volumeFsType,
 			Properties:    volumeProperties,
 		},
 		&params,
 		req,
 		nfsExport,
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	return withEncryption(resp, enc), nil
 }
 
 // createConsistencyGroupVolume provisions a CSI volume as one volume number of the shared resource derived
@@ -1351,7 +1408,7 @@ func (d *Driver) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsReques
 			SnapshotId:     snap.String(),
 			SourceVolumeId: snap.Source().String(),
 			CreationTime:   timestamppb.New(snap.CreationTime),
-			SizeBytes:      snap.SizeBytes,
+			SizeBytes:      snapshotSize(snap),
 			ReadyToUse:     snap.ReadyToUse,
 		}}
 	}
@@ -1376,7 +1433,7 @@ func (d *Driver) GetSnapshot(ctx context.Context, req *csi.GetSnapshotRequest) (
 		SnapshotId:     snaps[0].String(),
 		SourceVolumeId: snaps[0].Source().String(),
 		CreationTime:   timestamppb.New(snaps[0].CreationTime),
-		SizeBytes:      snaps[0].SizeBytes,
+		SizeBytes:      snapshotSize(snaps[0]),
 		ReadyToUse:     snaps[0].ReadyToUse,
 	}}, nil
 }
@@ -1395,7 +1452,22 @@ func (d *Driver) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandVolume
 		return nil, missingAttr("NodeExpandVolume", req.GetVolumeId(), "TargetPath")
 	}
 
-	err := d.linstorClient.NodeExpand(req.GetVolumePath())
+	volID, err := volume.ParseVolumeId(req.GetVolumeId())
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "failed to parse volume id: %v", err)
+	}
+
+	// A tenant-key mapper grows first; a block volume needs nothing more.
+	encrypted, err := d.expandTenantKey(ctx, volID, req.GetCapacityRange().GetRequiredBytes())
+	if err != nil {
+		return nil, err
+	}
+
+	if encrypted && req.GetVolumeCapability().GetBlock() != nil {
+		return &csi.NodeExpandVolumeResponse{}, nil
+	}
+
+	err = d.linstorClient.NodeExpand(req.GetVolumePath())
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, status.Errorf(codes.NotFound, "NodePublishVolume failed for %s: mount not found", req.GetVolumeId())
@@ -1431,6 +1503,10 @@ func (d *Driver) ControllerExpandVolume(ctx context.Context, req *csi.Controller
 		return nil, status.Errorf(codes.Internal, "ControllerExpandVolume - expand volume failed for volume id %s: %v", req.GetVolumeId(), err)
 	}
 
+	tenantKey := existingVolume.Properties[PropEncryptionMode] == volume.EncryptionTenantKey
+	reserve := reserveBytes(existingVolume.Properties)
+	requiredBytes += reserve
+
 	existingVolume.DeviceBytes[existingVolume.VolumeNumber] = requiredBytes
 
 	d.log.WithFields(logrus.Fields{
@@ -1448,8 +1524,28 @@ func (d *Driver) ControllerExpandVolume(ctx context.Context, req *csi.Controller
 	isRwx := req.GetVolumeCapability().GetAccessMode().GetMode() == csi.VolumeCapability_AccessMode_MULTI_NODE_SINGLE_WRITER ||
 		req.GetVolumeCapability().GetAccessMode().GetMode() == csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER
 
+	if tenantKey {
+		// The mapper on the node exposes exactly the new size; record it for
+		// NodeExpandVolume and for later stages.
+		if d.encryption != nil {
+			err := d.encryption.backend.SetResourceDefinitionProps(ctx, existingVolume.ResourceName, map[string]string{
+				PropEncryptionSizeBytes: strconv.FormatInt(requiredBytes-reserve, 10),
+			})
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "ControllerExpandVolume - failed to record the new size of %v: %v", existingVolume, err)
+			}
+		}
+
+		// The LUKS mapper on the node has to follow the device, for block
+		// volumes too.
+		return &csi.ControllerExpandVolumeResponse{
+			CapacityBytes:         existingVolume.Size() - reserve,
+			NodeExpansionRequired: true,
+		}, nil
+	}
+
 	return &csi.ControllerExpandVolumeResponse{
-		CapacityBytes: existingVolume.Size(),
+		CapacityBytes: existingVolume.Size() - reserve,
 		// Skip node expansion for:
 		// * block volumes: normal LINSTOR resize is enough
 		// * NFS export, handled by the NFS exporter
@@ -1663,7 +1759,7 @@ func AggregateGroupSnapshot(id string, snapshots ...*volume.Snapshot) *csi.Volum
 			GroupSnapshotId: groupSnapshotID,
 			CreationTime:    timestamppb.New(snap.CreationTime),
 			ReadyToUse:      snap.ReadyToUse,
-			SizeBytes:       snap.SizeBytes,
+			SizeBytes:       snapshotSize(snap),
 		})
 	}
 
@@ -1706,8 +1802,10 @@ func (d *Driver) Serve(ctx context.Context, listener net.Listener) error {
 	d.log.Debug("Preparing to start server")
 
 	// type UnaryServerInterceptor func(ctx context.Context, req interface{}, info *UnaryServerInfo, handler UnaryHandler) (resp interface{}, err error)
-	errHandler := func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
-		resp, err := handler(ctx, req)
+	errHandler := func(ctx context.Context, rawReq interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+		resp, err := handler(ctx, rawReq)
+		// Requests carry key Secrets (node-stage, copy keys); they are logged without them.
+		req := redactSecrets(rawReq)
 
 		if err == nil {
 			d.log.WithFields(logrus.Fields{

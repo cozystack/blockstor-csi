@@ -1,0 +1,72 @@
+# Refuses, at admission, tenant-key claims and DataVolumes outside a tenant
+# namespace, unless CDI or Velero creates them: the driver would refuse
+# them at CreateVolume and the claim would never bind. Block clones across
+# keys need the class of the clone's source, which admission cannot see;
+# they are kept away by cdi.kubevirt.io/clone-strategy: copy on the
+# tenant-key class and refused by the driver otherwise. See
+# docs/tenant-key-encryption.md.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: blockstor-csi-tenant-key
+  namespace: cozy-linstor
+data:
+  # Comma-separated tenant-key StorageClasses.
+  tenantKeyClasses: "replicated-tenant-key"
+  # A namespace with this label is a tenant namespace.
+  tenantNamespaceLabel: "namespace.cozystack.io/host"
+  # Controllers that create claims for tenants in platform namespaces; the
+  # driver resolves the owning tenant from their objects.
+  exemptUsers: "system:serviceaccount:cozy-kubevirt-cdi:cdi-sa,system:serviceaccount:cozy-velero:velero"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: blockstor-csi-tenant-key-claims
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["persistentvolumeclaims"]
+      - apiGroups: ["cdi.kubevirt.io"]
+        apiVersions: ["v1beta1"]
+        operations: ["CREATE"]
+        resources: ["datavolumes"]
+  variables:
+    - name: tenantKeyClasses
+      expression: "params.data['tenantKeyClasses'].split(',')"
+    - name: className
+      expression: >-
+        object.kind == 'DataVolume'
+        ? (has(object.spec.storage) && has(object.spec.storage.storageClassName) ? object.spec.storage.storageClassName
+          : (has(object.spec.pvc) && has(object.spec.pvc.storageClassName) ? object.spec.pvc.storageClassName : ''))
+        : (has(object.spec.storageClassName) ? object.spec.storageClassName : '')
+    - name: tenantNamespace
+      expression: >-
+        has(namespaceObject.metadata.labels) && params.data['tenantNamespaceLabel'] in namespaceObject.metadata.labels
+    - name: exempt
+      expression: "params.data['exemptUsers'].split(',').exists(u, u == request.userInfo.username)"
+  validations:
+    - expression: "!(variables.className in variables.tenantKeyClasses) || variables.tenantNamespace || variables.exempt"
+      messageExpression: >-
+        'tenant-key volumes are created only in the namespace that owns the key: ' + variables.className
+        + ' is a tenant-key class and ' + namespaceObject.metadata.name + ' is not a tenant namespace'
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: blockstor-csi-tenant-key-claims
+spec:
+  policyName: blockstor-csi-tenant-key-claims
+  validationActions: [Deny]
+  paramRef:
+    name: blockstor-csi-tenant-key
+    namespace: cozy-linstor
+    parameterNotFoundAction: Deny

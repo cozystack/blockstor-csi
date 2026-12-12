@@ -26,12 +26,19 @@ ADD --unpack https://github.com/LINBIT/linstor-wait-until/releases/download/$LIN
 FROM debian:trixie-slim
 ARG LINSTOR_WAIT_UNTIL
 
+# cryptsetup-bin, util-linux (blkid, blockdev) and drbd-utils (drbdsetup
+# status) serve tenant-key volumes, which the node plugin opens with LUKS2
+# above the volume's device.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       xfsprogs e2fsprogs nfs-common \
+      cryptsetup-bin util-linux drbd-utils \
       && apt-get clean && rm -rf /var/lib/apt/lists/* \
       && ln -sf /proc/mounts /etc/mtab
 
 COPY --from=builder /linstor-csi /
 COPY --from=downloader /linstor-wait-until /linstor-wait-until
+
+# cryptsetup keeps its metadata locks here.
+RUN mkdir -p /run/cryptsetup
 
 ENTRYPOINT ["/linstor-csi"]
