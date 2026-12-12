@@ -46,7 +46,7 @@ func TestCommandErrorCarriesNoStdin(t *testing.T) {
 	h := lukstest.NewHost()
 	h.AddDev("/dev/x", "")
 
-	err := (&luks.Cryptsetup{Exec: h}).Open(context.Background(), "/dev/x", "n", []byte("SECRET-KEY"))
+	err := (&luks.Cryptsetup{Exec: h}).Open(context.Background(), "/dev/x", "n", []byte("SECRET-KEY"), 0)
 	if err == nil {
 		t.Fatal("expected an error")
 	}

@@ -147,17 +147,32 @@ func (c *Cryptsetup) Format(ctx context.Context, dev string, key []byte) error {
 	return err
 }
 
+// sizeArgs limits a mapping to payloadBytes, rounded up to 4 KiB so it
+// holds whole sectors of any sector size; 0 maps the whole payload.
+func sizeArgs(payloadBytes int64) []string {
+	if payloadBytes <= 0 {
+		return nil
+	}
+
+	const align = 4096
+
+	sectors := (payloadBytes + align - 1) / align * align / 512
+
+	return []string{"--size", strconv.FormatInt(sectors, 10)}
+}
+
 // Open maps dev as /dev/mapper/name. The volume key goes into the dm-crypt
 // table rather than the kernel keyring, so a later resize needs no key.
 // Discards pass through, so space freed in the volume returns to thin
 // storage; whoever reads the backing device sees which blocks are free, never
 // what the others hold. A key that opens no keyslot is ErrNoKey.
-func (c *Cryptsetup) Open(ctx context.Context, dev, name string, key []byte) error {
-	_, err := c.run(ctx, Command{
-		Name:  "cryptsetup",
-		Args:  []string{"open", "--type", "luks2", "--disable-keyring", "--allow-discards", "--key-file", "-", dev, name},
-		Stdin: key,
-	})
+// A payloadBytes above zero limits the mapping to that size; see sizeArgs.
+func (c *Cryptsetup) Open(ctx context.Context, dev, name string, key []byte, payloadBytes int64) error {
+	args := []string{"open", "--type", "luks2", "--disable-keyring", "--allow-discards", "--key-file", "-"}
+	args = append(args, sizeArgs(payloadBytes)...)
+	args = append(args, dev, name)
+
+	_, err := c.run(ctx, Command{Name: "cryptsetup", Args: args, Stdin: key})
 	if IsWrongKey(err) {
 		return fmt.Errorf("%w: the key does not open %s", ErrNoKey, dev)
 	}
@@ -210,9 +225,13 @@ func (c *Cryptsetup) Status(ctx context.Context, name string) (MapperStatus, err
 	return st, nil
 }
 
-// Resize grows the mapping to the current size of its backing device.
-func (c *Cryptsetup) Resize(ctx context.Context, name string) error {
-	_, err := c.run(ctx, Command{Name: "cryptsetup", Args: []string{"resize", "--batch-mode", name}})
+// Resize sets the mapping to payloadBytes, or to the whole payload of its
+// backing device for 0.
+func (c *Cryptsetup) Resize(ctx context.Context, name string, payloadBytes int64) error {
+	args := append([]string{"resize", "--batch-mode"}, sizeArgs(payloadBytes)...)
+	args = append(args, name)
+
+	_, err := c.run(ctx, Command{Name: "cryptsetup", Args: args})
 
 	return err
 }

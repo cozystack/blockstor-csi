@@ -586,12 +586,16 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		return d.createConsistencyGroupVolume(ctx, req, &params, fsType, nfsExport, requiredBytes, pvcNamespace, group)
 	}
 
-	// The LUKS header and the room in-place encryption needs come on top of
-	// what was asked for; the volume reports only the payload. LINSTOR must not
-	// create a filesystem: it would land below LUKS, in plaintext.
+	// The LUKS header comes on top of what was asked for; the volume reports
+	// and exposes exactly the request. LINSTOR must not create a filesystem:
+	// it would land below LUKS, in plaintext.
 	volumeFsType := fsType
 
 	if enc != nil {
+		if enc.mode == volume.EncryptionTenantKey {
+			enc.props[PropEncryptionSizeBytes] = strconv.FormatInt(volumeBytes[0], 10)
+		}
+
 		volumeBytes[0] += enc.reserveBytes
 		volumeFsType = ""
 	}
@@ -1521,7 +1525,18 @@ func (d *Driver) ControllerExpandVolume(ctx context.Context, req *csi.Controller
 		req.GetVolumeCapability().GetAccessMode().GetMode() == csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER
 
 	if tenantKey {
-		// The LUKS mapper on the node has to follow the DRBD device, for block
+		// The mapper on the node exposes exactly the new size; record it for
+		// NodeExpandVolume and for later stages.
+		if d.encryption != nil {
+			err := d.encryption.backend.SetResourceDefinitionProps(ctx, existingVolume.ResourceName, map[string]string{
+				PropEncryptionSizeBytes: strconv.FormatInt(requiredBytes-reserve, 10),
+			})
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "ControllerExpandVolume - failed to record the new size of %v: %v", existingVolume, err)
+			}
+		}
+
+		// The LUKS mapper on the node has to follow the device, for block
 		// volumes too.
 		return &csi.ControllerExpandVolumeResponse{
 			CapacityBytes:         existingVolume.Size() - reserve,

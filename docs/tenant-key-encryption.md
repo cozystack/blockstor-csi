@@ -78,12 +78,15 @@ The plugin advertises `STAGE_UNSTAGE_VOLUME`. Staging is a no-op for every volum
 | `Aux/tenant-key.cozystack.io/kek-id` | ID of the KEK the keyslot opens with, once known |
 | `Aux/tenant-key.cozystack.io/mkfs-params` | mkfs options from the class, applied on the mapper |
 | `Aux/tenant-key.cozystack.io/reserve-bytes` | space provisioned above the reported capacity; expansion keeps it |
+| `Aux/tenant-key.cozystack.io/size-bytes` | the size the mapper exposes: the request, updated on expansion |
 
 `-` stands for an empty value. The prefix avoids the words blockstor's REST API redacts in property names (`encrypt`, `secret`, `passphrase`).
 
 ## Sizes
 
-The payload starts at a fixed 32 MiB (`luksFormat --offset`): left to itself, cryptsetup aligned it there anyway on the devices measured, and a fixed offset keeps it independent of the device and of the cryptsetup version. A tenant-key volume is provisioned 33 MiB above the request and reports the request, so its payload is never smaller than a plain volume of the same request, whatever the storage rounds to: a copy of a plain image into a tenant-key volume of the image's size fits. A snapshot reports the same user-visible size as its source, so it restores into a claim of the source's size, and a restore does not grow from one generation to the next.
+The payload starts at a fixed 32 MiB (`luksFormat --offset`): left to itself, cryptsetup aligned it there anyway on the devices measured, and a fixed offset keeps it independent of the device and of the cryptsetup version. A tenant-key volume is provisioned 33 MiB above the request, reports the request, and its mapper exposes exactly the request (`cryptsetup open --size`, rounded up to 4 KiB), however the storage rounded the device up. A copy of a tenant-key volume therefore fits into any volume of the same request. A snapshot reports the same size as its source, so it restores into a claim of the source's size, and a restore does not grow from one generation to the next.
+
+The other direction depends on the plain volume. DRBD on a zvol exposes a few KiB more than was asked for (8 KiB per GiB-sized request on the stand), and a block copy reads the whole device, so a copy of such a plain volume needs a tenant-key target that much larger than the source's request. No driver-side size can match both: the slack of a plain volume depends on its own size, pool and DRBD settings.
 
 ## Clones, snapshots, golden images, backups
 

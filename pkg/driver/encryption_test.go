@@ -5,6 +5,7 @@ package driver
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -1048,6 +1049,7 @@ func TestSnapshotSizeIsTheUserVisibleSize(t *testing.T) {
 	}{
 		"tenant-key":            {props: map[string]string{PropEncryptionMode: "tenant-key", PropEncryptionReserveBytes: strconv.Itoa(luks.ReserveBytes)}, size: user + luks.ReserveBytes, want: user},
 		"tenant-key, no record": {props: map[string]string{PropEncryptionMode: "tenant-key"}, size: user + luks.ReserveBytes, want: user},
+		"recorded size":         {props: map[string]string{PropEncryptionMode: "tenant-key", PropEncryptionSizeBytes: strconv.Itoa(user)}, size: user + luks.ReserveBytes + 4096, want: user},
 		"plain":                 {props: map[string]string{}, size: user, want: user},
 		"not reported":          {size: user, want: user},
 	} {
@@ -1085,5 +1087,40 @@ func TestKeyBoundaryNamesTheSourceKey(t *testing.T) {
 
 	if !strings.Contains(err.Error(), `namespace "tenant-b" (key k1)`) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// A tenant-key volume exposes exactly the request, the size a plain volume
+// of the same request reports, however the storage rounded its device up. A
+// copy of it then fits into a plain volume of the same size, and the other
+// way round.
+func TestVisibleSizeMatchesPlain(t *testing.T) {
+	const request = 1 << 30
+
+	plain := withEncryption(&csi.CreateVolumeResponse{Volume: &csi.Volume{CapacityBytes: request}}, nil)
+
+	e := newNodeEnv(t, luks.PhaseNew)
+	e.backend.props[testVolume][PropEncryptionSizeBytes] = strconv.Itoa(request)
+	e.host.Devs[testDevice].Size = request + luks.ReserveBytes + 4096
+
+	if _, err := e.d.NodeStageVolume(context.Background(), stageReq(keySecret(), false)); err != nil {
+		t.Fatal(err)
+	}
+
+	want := fmt.Sprintf("--size %d ", plain.Volume.CapacityBytes/512)
+	if open := strings.Join(e.host.Args("open")[0], " "); !strings.Contains(open, want) {
+		t.Fatalf("open %q does not expose the plain volume's %d bytes", open, plain.Volume.CapacityBytes)
+	}
+
+	// Growing follows the recorded size, not the device.
+	e.backend.props[testVolume][PropEncryptionSizeBytes] = strconv.Itoa(2 * request)
+	e.host.Devs[testDevice].Size = 2*request + luks.ReserveBytes + 8192
+
+	if _, err := e.d.expandTenantKey(context.Background(), volume.ID{ResourceName: testVolume}, 2*request-4096); err != nil {
+		t.Fatal(err)
+	}
+
+	if resize := strings.Join(e.host.Args("resize")[0], " "); !strings.Contains(resize, fmt.Sprintf("--size %d ", 2*request/512)) {
+		t.Fatalf("resize %q", resize)
 	}
 }

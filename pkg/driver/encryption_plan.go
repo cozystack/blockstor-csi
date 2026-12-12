@@ -232,6 +232,7 @@ func (d *Driver) planEncryption(ctx context.Context, req *csi.CreateVolumeReques
 			PropEncryptionUUID:       propUnset,
 			PropEncryptionKEKID:      propUnset,
 			PropEncryptionMkfsParams: orUnset(params.FSOpts),
+			PropEncryptionSizeBytes:  propUnset,
 		},
 	}
 
@@ -345,11 +346,25 @@ func withEncryption(resp *csi.CreateVolumeResponse, plan *encryptionPlan) *csi.C
 // restore of the same size as its source would be refused, and each
 // generation of snapshot and restore would grow by the reserve.
 func snapshotSize(snap *volume.Snapshot) int64 {
+	if n := sizeBytes(snap.ResourceDefinitionProps); n > 0 {
+		return n
+	}
+
 	if r := reserveBytes(snap.ResourceDefinitionProps); r > 0 && snap.SizeBytes > r {
 		return snap.SizeBytes - r
 	}
 
 	return snap.SizeBytes
+}
+
+// sizeBytes is the size a tenant-key volume exposes, 0 when not recorded.
+func sizeBytes(props map[string]string) int64 {
+	n, err := strconv.ParseInt(props[PropEncryptionSizeBytes], 10, 64)
+	if err != nil || n < 0 {
+		return 0
+	}
+
+	return n
 }
 
 // reserveBytes is how much a volume was provisioned above its reported

@@ -348,13 +348,13 @@ func TestResize(t *testing.T) {
 	d := e.host.AddDev(testDev, "crypto_LUKS")
 	d.Size = 2 << 30
 
-	if err := e.m.Resize(context.Background(), testName, testDev, 1<<30); !errors.Is(err, luks.ErrNotStaged) {
+	if err := e.m.Resize(context.Background(), testName, testDev, 1<<30, 0); !errors.Is(err, luks.ErrNotStaged) {
 		t.Fatalf("err = %v", err)
 	}
 
 	e.host.Mappers[testName] = testDev
 
-	if err := e.m.Resize(context.Background(), testName, testDev, 3<<30); !errors.Is(err, luks.ErrInProgress) {
+	if err := e.m.Resize(context.Background(), testName, testDev, 3<<30, 0); !errors.Is(err, luks.ErrInProgress) {
 		t.Fatalf("err = %v: must wait until the backing device grew", err)
 	}
 
@@ -362,7 +362,7 @@ func TestResize(t *testing.T) {
 		t.Fatal("resized before the backing device grew")
 	}
 
-	if err := e.m.Resize(context.Background(), testName, testDev, 2<<30); err != nil {
+	if err := e.m.Resize(context.Background(), testName, testDev, 2<<30, 1<<30); err != nil {
 		t.Fatal(err)
 	}
 
@@ -390,5 +390,46 @@ func TestClose(t *testing.T) {
 func TestMapperName(t *testing.T) {
 	if got := luks.MapperName("cg-1234/3"); got != "bcsi-cg-1234-3" {
 		t.Fatal(got)
+	}
+}
+
+// The mapping exposes exactly what was asked for, whatever the storage rounded
+// the device up to: a copy of the volume then fits a plain volume of the same
+// request.
+func TestOpenExposesThePayloadSize(t *testing.T) {
+	e := newEnv(t)
+	e.host.AddDev(testDev, "")
+	e.store.State = luks.State{Phase: luks.PhaseNew}
+
+	req := e.req(kek("k1", "p1"), true)
+	req.PayloadBytes = 1 << 30
+
+	if _, err := e.m.Open(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+
+	if open := strings.Join(e.host.Args("open")[0], " "); !strings.Contains(open, "--size 2097152 ") {
+		t.Fatalf("open %q must expose exactly 1 GiB", open)
+	}
+
+	e.host.Devs[testDev].Size = 2<<30 + luks.ReserveBytes
+	if err := e.m.Resize(context.Background(), testName, testDev, 2<<30+luks.HeaderBytes, 2<<30); err != nil {
+		t.Fatal(err)
+	}
+
+	if resize := strings.Join(e.host.Args("resize")[0], " "); !strings.Contains(resize, "--size 4194304 ") {
+		t.Fatalf("resize %q must expose exactly 2 GiB", resize)
+	}
+
+	// An odd request is rounded up to whole 4 KiB sectors, never down.
+	delete(e.host.Mappers, testName)
+	req.PayloadBytes = 1<<30 + 1
+
+	if _, err := e.m.Open(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+
+	if open := strings.Join(e.host.Args("open")[1], " "); !strings.Contains(open, "--size 2097160 ") {
+		t.Fatalf("open %q", open)
 	}
 }
