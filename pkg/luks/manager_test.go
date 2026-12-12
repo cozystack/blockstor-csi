@@ -423,6 +423,7 @@ func TestOpenExposesThePayloadSize(t *testing.T) {
 
 	// An odd request is rounded up to whole 4 KiB sectors, never down.
 	delete(e.host.Mappers, testName)
+
 	req.PayloadBytes = 1<<30 + 1
 
 	if _, err := e.m.Open(context.Background(), req); err != nil {

@@ -342,6 +342,7 @@ func TestValidatorDoesNotBlockWithoutPVAccess(t *testing.T) {
 	go func() {
 		v, err := NewRWXBlockValidator(t.Context(), client, 0, logrus.NewEntry(logrus.New()))
 		require.NoError(t, err)
+
 		done <- v
 	}()
 
