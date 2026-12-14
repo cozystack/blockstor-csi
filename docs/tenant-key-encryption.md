@@ -45,14 +45,13 @@ The key is a random 32-byte key-encryption key (KEK). It is made once, when the 
 |---|---|
 | `kek-id` | stable ID of the KEK |
 | `wrapped-kek` | base64 of a 12-byte nonce followed by AES-256-GCM(wrapKey, KEK), with `kek-id` as additional data |
-| `salt` | base64 of at least 16 random bytes (32 are written) |
-| `wrap` | how wrapKey is derived: `passphrase` or `raw-key` |
-| `passphrase` | the passphrase, for `wrap: passphrase` |
-| `raw-key` | base64 of a 32-byte key, for `wrap: raw-key` |
+| `wrap-key` | base64 of the 32-byte wrapKey |
+| `salt` | base64 of the salt wrapKey was derived with; the node plugin ignores it |
+| `wrap` | how wrapKey was derived, `passphrase` or `raw-key`; the node plugin ignores it |
 
-wrapKey is Argon2id(passphrase, salt; 3 passes, 64 MiB, 4 lanes, 32 bytes) for `passphrase` and HKDF-SHA256(raw key, salt, info `cozystack.io/tenant-kek-wrap/v1`, 32 bytes) for `raw-key`. The node sees the Secret's data and never its annotations, so the Argon2id parameters are fixed per `wrap` value; other parameters would come with a new `wrap` value. Every value is text, because kubelet hands the Secret to the plugin as protobuf strings and refuses bytes that are not UTF-8. `pkg/luks/keys_test.go` holds golden vectors for the whole format.
+The API that owns the key derives wrapKey once, when the tenant sets a passphrase or a raw key: Argon2id(passphrase, salt; 3 passes, 64 MiB, 4 lanes, 32 bytes) for a passphrase, HKDF-SHA256(raw key, salt, info `cozystack.io/tenant-kek-wrap/v1`, 32 bytes) for a raw key. It stores the result and discards the passphrase or raw key, so neither ever reaches the cluster's storage or a node. `salt` and `wrap` let the API tell a repeated `set` of the same secret from a new one. Every value is text, because kubelet hands the Secret to the plugin as protobuf strings and refuses bytes that are not UTF-8. `pkg/luks/keys_test.go` unwraps the golden `wrapped-kek` values from `wrap-key` alone.
 
-The node plugin derives wrapKey, unwraps the KEK, opens or formats the volume with it and wipes it. A new passphrase re-wraps the same KEK: no header changes, no per-volume work, and it works with volumes open, during live migration, and for snapshots and ciphertext backups made before. Deleting the Secret deletes the only copy of the KEK, after which no passphrase opens the volumes again; a backup of the Secret (an etcd backup, for instance) keeps the key alive until it expires.
+The node plugin decodes wrapKey, unwraps the KEK, opens or formats the volume with it and wipes both. It derives nothing. A Secret without `wrap-key`, such as one carrying a `passphrase` or `raw-key` instead, is refused at stage with `FailedPrecondition` and nothing is formatted. A new tenant secret re-wraps the same KEK under a new wrapKey: no header changes, no per-volume work, and it works with volumes open, during live migration, and for snapshots and ciphertext backups made before. Deleting the Secret deletes the only copy of the KEK, after which nothing opens the volumes again; a backup of the Secret (an etcd backup, for instance) keeps the key alive until it expires.
 
 ## What the node plugin does
 
@@ -144,4 +143,4 @@ Backups:
 
 ## Testing
 
-`go test ./pkg/...` runs the key format against golden vectors, the node-side state machine against a fake cryptsetup and blkid (`pkg/luks/lukstest`), and the controller's checks and owner resolution against fake LINSTOR and Kubernetes clients; the provisioner patch has its own tests. `hack/e2e-tenant-key.sh` runs on a real cluster and writes key Secrets with `hack/tenant-key-secret`: ciphertext on DRBD, one keyslot with the payload at 32 MiB and discards on, an open event, restart, a volume provisioned before its key, a passphrase change that leaves the header alone, block clones refused into a plain class and across keys, a read-only ciphertext copy that carries the header, CDI copies of a plain volume and into another tenant, lock on key deletion, and with the matching variables set, a snapshot restored at the source's size and a class without DRBD.
+`go test ./pkg/...` runs the key format against golden vectors, the node-side state machine against a fake cryptsetup and blkid (`pkg/luks/lukstest`), and the controller's checks and owner resolution against fake LINSTOR and Kubernetes clients; the provisioner patch has its own tests. `hack/e2e-tenant-key.sh` runs on a real cluster and writes key Secrets with `hack/tenant-key-secret`: ciphertext on DRBD, one keyslot with the payload at 32 MiB and discards on, an open event, restart, a volume provisioned before its key, a change of the wrap key that leaves the header alone, block clones refused into a plain class and across keys, a read-only ciphertext copy that carries the header, CDI copies of a plain volume and into another tenant, lock on key deletion, and with the matching variables set, a snapshot restored at the source's size and a class without DRBD.
