@@ -217,6 +217,18 @@ func wantCode(t *testing.T, err error, code codes.Code) {
 	}
 }
 
+// wantReason checks a CreateVolume refusal: its code, and the reason word its
+// message starts with.
+func wantReason(t *testing.T, err error, code codes.Code, reason string) {
+	t.Helper()
+
+	wantCode(t, err, code)
+
+	if msg := status.Convert(err).Message(); !strings.HasPrefix(msg, reason+": CreateVolume failed for ") {
+		t.Fatalf("message = %q, want it to start with %q", msg, reason+": ")
+	}
+}
+
 func TestPlanPlainVolume(t *testing.T) {
 	e := newTestEnv(t, nil)
 
@@ -230,7 +242,7 @@ func TestPlanWithoutEncryptionSupport(t *testing.T) {
 	d := &Driver{}
 
 	_, err := d.planEncryption(context.Background(), createReq("tenant-a", "data", nil), params(t, "encryption", "tenant-key"), "", false)
-	wantCode(t, err, codes.FailedPrecondition)
+	wantReason(t, err, codes.FailedPrecondition, ReasonEncryptionNotEnabled)
 }
 
 func TestPlanNewTenantKeyVolume(t *testing.T) {
@@ -279,13 +291,13 @@ func TestPlanRejectsBadClasses(t *testing.T) {
 		params []string
 		fsType string
 		nfs    bool
-		code   codes.Code
+		reason string
 	}{
-		"fixed secret namespace": {sc: map[string]string{"csi.storage.k8s.io/node-stage-secret-namespace": "tenant-root"}, code: codes.InvalidArgument},
-		"no node-stage secret":   {sc: map[string]string{"csi.storage.k8s.io/node-stage-secret-name": "", "csi.storage.k8s.io/node-stage-secret-namespace": ""}, code: codes.InvalidArgument},
-		"fixed expand namespace": {sc: map[string]string{"csi.storage.k8s.io/node-expand-secret-namespace": "kube-system"}, code: codes.InvalidArgument},
-		"luks below drbd":        {params: []string{"layerList", "drbd luks storage"}, code: codes.InvalidArgument},
-		"rwx filesystem":         {nfs: true, code: codes.InvalidArgument},
+		"fixed secret namespace": {sc: map[string]string{"csi.storage.k8s.io/node-stage-secret-namespace": "tenant-root"}, reason: ReasonInvalidTenantKeyClass},
+		"no node-stage secret":   {sc: map[string]string{"csi.storage.k8s.io/node-stage-secret-name": "", "csi.storage.k8s.io/node-stage-secret-namespace": ""}, reason: ReasonInvalidTenantKeyClass},
+		"fixed expand namespace": {sc: map[string]string{"csi.storage.k8s.io/node-expand-secret-namespace": "kube-system"}, reason: ReasonInvalidTenantKeyClass},
+		"luks below drbd":        {params: []string{"layerList", "drbd luks storage"}, reason: ReasonInvalidTenantKeyClass},
+		"rwx filesystem":         {nfs: true, reason: ReasonUnsupportedAccessMode},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newTestEnv(t, []runtime.Object{tenantKeySC(tc.sc), pvc("tenant-a", "data", tenantKeyClass)})
@@ -293,7 +305,7 @@ func TestPlanRejectsBadClasses(t *testing.T) {
 			p := append([]string{"encryption", "tenant-key"}, tc.params...)
 
 			_, err := e.d.planEncryption(context.Background(), createReq("tenant-a", "data", nil), params(t, p...), tc.fsType, tc.nfs)
-			wantCode(t, err, tc.code)
+			wantReason(t, err, codes.InvalidArgument, tc.reason)
 		})
 	}
 }
@@ -302,14 +314,14 @@ func TestPlanNeedsPVCMetadata(t *testing.T) {
 	e := newTestEnv(t, nil)
 
 	_, err := e.d.planEncryption(context.Background(), &csi.CreateVolumeRequest{Name: "pvc-1"}, params(t, "encryption", "tenant-key"), "", false)
-	wantCode(t, err, codes.FailedPrecondition)
+	wantReason(t, err, codes.FailedPrecondition, ReasonPVCNamespaceMissing)
 }
 
 func TestPlanRawCiphertextIsBlockOnly(t *testing.T) {
 	e := newTestEnv(t, []runtime.Object{pvc("tenant-a", "copy", rawClass)})
 
 	_, err := e.d.planEncryption(context.Background(), createReq("tenant-a", "copy", nil), params(t, "encryption", "raw-ciphertext"), "ext4", false)
-	wantCode(t, err, codes.InvalidArgument)
+	wantReason(t, err, codes.InvalidArgument, ReasonUnsupportedAccessMode)
 }
 
 func volumeSource(id string) *csi.VolumeContentSource {
@@ -349,7 +361,7 @@ func TestPlanRefusesEncryptedSourceIntoPlainClass(t *testing.T) {
 	e.backend.props["pvc-src"] = tenantKeyProps("tenant-a", "ready", "u-1")
 
 	_, err := e.d.planEncryption(context.Background(), createReq("tenant-a", "copy", volumeSource("pvc-src")), params(t), "", false)
-	wantCode(t, err, codes.InvalidArgument)
+	wantReason(t, err, codes.InvalidArgument, ReasonKeyBoundary)
 }
 
 func TestPlanRestoreFromUnknownSourceRefused(t *testing.T) {
@@ -357,7 +369,7 @@ func TestPlanRestoreFromUnknownSourceRefused(t *testing.T) {
 	e.backend.snaps["snap-1"] = &volume.Snapshot{SnapshotId: volume.SnapshotId{SourceName: "gone"}}
 
 	_, err := e.d.planEncryption(context.Background(), createReq("tenant-a", "copy", snapshotSource("snap-1")), params(t, "encryption", "tenant-key"), "", false)
-	wantCode(t, err, codes.FailedPrecondition)
+	wantReason(t, err, codes.FailedPrecondition, ReasonSourceEncryptionUnknown)
 }
 
 // cdiClone builds the objects CDI v1.66.1 leaves for a cross-namespace clone of
@@ -401,7 +413,7 @@ func TestPlanRefusesBlockCopiesAcrossKeys(t *testing.T) {
 			e.backend.snaps["snap-1"] = &volume.Snapshot{SnapshotId: volume.SnapshotId{SourceName: "pvc-src"}}
 
 			_, err := e.d.planEncryption(context.Background(), createReq("tenant-a", "copy", tc.src), params(t, "encryption", "tenant-key"), "", false)
-			wantCode(t, err, codes.InvalidArgument)
+			wantReason(t, err, codes.InvalidArgument, ReasonKeyBoundary)
 
 			if !strings.Contains(err.Error(), tc.hint) {
 				t.Fatalf("err = %v, want a hint containing %q", err, tc.hint)
@@ -469,7 +481,7 @@ func TestPlanKeyBoundary(t *testing.T) {
 
 			plan, err := e.d.planEncryption(context.Background(), createReq("tenant-a", "copy", src), params(t, kv...), "", false)
 			if !tc.allowed {
-				wantCode(t, err, codes.InvalidArgument)
+				wantReason(t, err, codes.InvalidArgument, ReasonKeyBoundary)
 
 				if !strings.Contains(err.Error(), "pod-based copy") {
 					t.Fatalf("err = %v, want it to point at a pod-based copy", err)
@@ -648,7 +660,7 @@ func TestPlanVeleroBackupOfAnotherTenantRefused(t *testing.T) {
 	e.backend.props["pvc-src"] = tenantKeyProps("tenant-a", "ready", "u-1")
 
 	_, err := e.d.planEncryption(context.Background(), createReq("cozy-velero", "backup-1", volumeSource("pvc-src")), params(t, "encryption", "raw-ciphertext"), "", false)
-	wantCode(t, err, codes.InvalidArgument)
+	wantReason(t, err, codes.InvalidArgument, ReasonKeyBoundary)
 }
 
 func TestPlanVeleroOwnerUIDMismatch(t *testing.T) {

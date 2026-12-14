@@ -5,6 +5,7 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -54,6 +55,46 @@ func fromProp(s string) string {
 	}
 
 	return s
+}
+
+// Reasons that start the message of a CreateVolume refusal for an encrypted
+// volume. external-provisioner copies the message into the PVC's
+// ProvisioningFailed event, so integrators can tell refusals apart without
+// parsing prose. They are part of the driver's interface: never rename one.
+const (
+	// ReasonKeyBoundary: a block clone or restore whose source and target
+	// differ in encryption mode or key namespace.
+	ReasonKeyBoundary = "KeyBoundary"
+	// ReasonSourceEncryptionUnknown: the driver cannot tell whether the
+	// source is encrypted.
+	ReasonSourceEncryptionUnknown = "SourceEncryptionUnknown"
+	// ReasonEncryptionNotEnabled: the class asks for a mode this driver does
+	// not run.
+	ReasonEncryptionNotEnabled = "EncryptionNotEnabled"
+	// ReasonInvalidTenantKeyClass: no node-stage Secret, a fixed Secret
+	// namespace, or luks in the layer list.
+	ReasonInvalidTenantKeyClass = "InvalidTenantKeyClass"
+	// ReasonUnsupportedAccessMode: a ReadWriteMany filesystem volume, or a
+	// raw-ciphertext filesystem volume.
+	ReasonUnsupportedAccessMode = "UnsupportedAccessMode"
+	// ReasonPVCNamespaceMissing: external-provisioner runs without
+	// --extra-create-metadata.
+	ReasonPVCNamespaceMissing = "PVCNamespaceMissing"
+)
+
+// refuse builds a CreateVolume refusal whose message starts with reason.
+func refuse(code codes.Code, reason string, req *csi.CreateVolumeRequest, format string, args ...any) error {
+	return status.Errorf(code, "%s: CreateVolume failed for %s: %s", reason, req.GetName(), fmt.Sprintf(format, args...))
+}
+
+// invalidClassError is a class check that failed on the class itself rather
+// than on reading it.
+type invalidClassError struct{ msg string }
+
+func (e *invalidClassError) Error() string { return e.msg }
+
+func invalidClass(format string, args ...any) error {
+	return &invalidClassError{msg: fmt.Sprintf(format, args...)}
 }
 
 // sourceEncryption returns the encryption properties of the volume a request
@@ -115,7 +156,7 @@ func (d *Driver) sourceEncryption(ctx context.Context, req *csi.CreateVolumeRequ
 			return nil, true, nil
 		}
 
-		return nil, true, status.Errorf(codes.FailedPrecondition, "CreateVolume failed for %s: cannot tell whether source %s is encrypted: %v", req.GetName(), rdName, err)
+		return nil, true, refuse(codes.FailedPrecondition, ReasonSourceEncryptionUnknown, req, "cannot tell whether source %s is encrypted: %v", rdName, err)
 	}
 
 	return props, true, nil
@@ -134,7 +175,7 @@ func keyBoundary(req *csi.CreateVolumeRequest, format string, args ...any) error
 		hint = "restore the snapshot into a class with the same key first, then copy that volume with " + podCopy
 	}
 
-	return status.Errorf(codes.InvalidArgument, "CreateVolume failed for %s: %s; a block clone or restore cannot cross keys: %s", req.GetName(), fmt.Sprintf(format, args...), hint)
+	return refuse(codes.InvalidArgument, ReasonKeyBoundary, req, "%s; a block clone or restore cannot cross keys: %s", fmt.Sprintf(format, args...), hint)
 }
 
 // sourceKey names the key a source is under: its owner namespace, and the ID
@@ -165,7 +206,7 @@ func (d *Driver) planEncryption(ctx context.Context, req *csi.CreateVolumeReques
 
 	if d.encryption == nil {
 		if mode != "" {
-			return nil, status.Errorf(codes.FailedPrecondition, "CreateVolume failed for %s: encryption %q is not enabled in this driver", req.GetName(), mode)
+			return nil, refuse(codes.FailedPrecondition, ReasonEncryptionNotEnabled, req, "encryption %q is not enabled in this driver", mode)
 		}
 
 		return nil, nil
@@ -189,22 +230,22 @@ func (d *Driver) planEncryption(ctx context.Context, req *csi.CreateVolumeReques
 	}
 
 	if slices.Contains(params.LayerList, devicelayerkind.Luks) {
-		return nil, status.Errorf(codes.InvalidArgument, "CreateVolume failed for %s: encryption %q opens LUKS in the node plugin; remove luks from the layer list", req.GetName(), mode)
+		return nil, refuse(codes.InvalidArgument, ReasonInvalidTenantKeyClass, req, "encryption %q opens LUKS in the node plugin; remove luks from the layer list", mode)
 	}
 
 	if nfsExport {
-		return nil, status.Errorf(codes.InvalidArgument, "CreateVolume failed for %s: encryption %q does not support ReadWriteMany filesystem volumes", req.GetName(), mode)
+		return nil, refuse(codes.InvalidArgument, ReasonUnsupportedAccessMode, req, "encryption %q does not support ReadWriteMany filesystem volumes", mode)
 	}
 
 	if mode == volume.EncryptionRawCiphertext && fsType != "" {
-		return nil, status.Errorf(codes.InvalidArgument, "CreateVolume failed for %s: %q volumes hold ciphertext and are block volumes only", req.GetName(), mode)
+		return nil, refuse(codes.InvalidArgument, ReasonUnsupportedAccessMode, req, "%q volumes hold ciphertext and are block volumes only", mode)
 	}
 
 	pvcNamespace := req.GetParameters()[ParameterCsiPvcNamespace]
 	pvcName := req.GetParameters()[ParameterCsiPvcName]
 
 	if pvcNamespace == "" || pvcName == "" {
-		return nil, status.Errorf(codes.FailedPrecondition, "CreateVolume failed for %s: encryption %q needs the PVC namespace; run external-provisioner with --extra-create-metadata", req.GetName(), mode)
+		return nil, refuse(codes.FailedPrecondition, ReasonPVCNamespaceMissing, req, "encryption %q needs the PVC namespace; run external-provisioner with --extra-create-metadata", mode)
 	}
 
 	if d.encryption.kube == nil || d.encryption.resolver == nil {
@@ -213,6 +254,11 @@ func (d *Driver) planEncryption(ctx context.Context, req *csi.CreateVolumeReques
 
 	if mode == volume.EncryptionTenantKey {
 		if err := d.checkTenantKeyClass(ctx, pvcNamespace, pvcName); err != nil {
+			var invalid *invalidClassError
+			if errors.As(err, &invalid) {
+				return nil, refuse(codes.InvalidArgument, ReasonInvalidTenantKeyClass, req, "%v", err)
+			}
+
 			return nil, status.Errorf(codes.InvalidArgument, "CreateVolume failed for %s: %v", req.GetName(), err)
 		}
 	}
@@ -305,16 +351,16 @@ func (d *Driver) checkTenantKeyClass(ctx context.Context, namespace, name string
 	}
 
 	if sc.Parameters[scNodeStageSecretName] == "" {
-		return fmt.Errorf("storage class %s sets encryption %q but no %s", sc.Name, volume.EncryptionTenantKey, scNodeStageSecretName)
+		return invalidClass("storage class %s sets encryption %q but no %s", sc.Name, volume.EncryptionTenantKey, scNodeStageSecretName)
 	}
 
 	if sc.Parameters[scNodeStageSecretNamespace] != scPVCNamespaceTemplate {
-		return fmt.Errorf("storage class %s must set %s to %q, so that each volume uses the key of its own namespace", sc.Name, scNodeStageSecretNamespace, scPVCNamespaceTemplate)
+		return invalidClass("storage class %s must set %s to %q, so that each volume uses the key of its own namespace", sc.Name, scNodeStageSecretNamespace, scPVCNamespaceTemplate)
 	}
 
 	for _, key := range scNodeSecretNamespaces {
 		if v, ok := sc.Parameters[key]; ok && v != scPVCNamespaceTemplate {
-			return fmt.Errorf("storage class %s must set %s to %q", sc.Name, key, scPVCNamespaceTemplate)
+			return invalidClass("storage class %s must set %s to %q", sc.Name, key, scPVCNamespaceTemplate)
 		}
 	}
 
