@@ -54,22 +54,21 @@ workdir=$(mktemp -d)
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 
-# key_secret NAMESPACE PASSPHRASE KEK_ID
+# key_secret NAMESPACE KEK_ID
 # Writes the Secret: the namespace's KEK, made on the first call and kept
-# for later ones, wrapped under PASSPHRASE with a fresh salt. Calling it
-# again with another passphrase is what a passphrase change does.
-# Passphrases and keys go through files, never argv.
+# for later ones, wrapped under a fresh random wrap key. Calling it again
+# is what a change of the tenant's secret looks like to the node.
+# Keys go through files, never argv.
 key_secret() {
-  local ns=$1 pass=$2 id=$3 kek=$workdir/kek-$1 out=$workdir/secret-$1
+  local ns=$1 id=$2 kek=$workdir/kek-$1 out=$workdir/secret-$1
   [ -f "$kek" ] || head -c 32 /dev/urandom >"$kek"
-  printf '%s' "$pass" >"$workdir/pass"
   rm -rf "$out"
-  (cd "$repo" && go run ./hack/tenant-key-secret -kek "$kek" -kek-id "$id" -passphrase-file "$workdir/pass" -out "$out")
+  (cd "$repo" && go run ./hack/tenant-key-secret -kek "$kek" -kek-id "$id" -out "$out")
   local args=() f
   for f in "$out"/*; do args+=("--from-file=$(basename "$f")=$f"); done
   k -n "$ns" create secret generic default.encryption-key --type=cozystack.io/encryption-key \
     "${args[@]}" --dry-run=client -o yaml | k apply -f -
-  rm -rf "$workdir/pass" "$out"
+  rm -rf "$out"
 }
 
 pvc() { # NAMESPACE NAME CLASS MODE [SOURCE_PVC]
@@ -204,7 +203,7 @@ volumeBindingMode: Immediate
 EOF
 k create namespace "$NS_A"
 k create namespace "$NS_B"
-key_secret "$NS_A" "first passphrase for tenant a" k1
+key_secret "$NS_A" k1
 
 log "block volume: the workload sees plaintext, DRBD carries ciphertext"
 pvc "$NS_A" block "$SC" Block
@@ -236,16 +235,16 @@ log "a volume provisioned before the key waits for it"
 pvc "$NS_B" early "$SC" Block
 pod "$NS_B" early early Block "true"
 stays_pending "$NS_B" early 30
-key_secret "$NS_B" "passphrase of tenant b" k1
+key_secret "$NS_B" k1
 ready "$NS_B" early
 
-log "a new passphrase re-wraps the KEK and leaves the header alone"
-key_secret "$NS_A" "second passphrase for tenant a" k1
+log "a new wrap key re-wraps the KEK and leaves the header alone"
+key_secret "$NS_A" k1
 k -n "$NS_A" delete pod block --wait=true
 pod "$NS_A" block block Block "true"
 ready "$NS_A" block
 after=$(node_exec "$NS_A" block "cryptsetup luksDump --dump-json-metadata \$($backing_device)")
-[ "$(jq -c .keyslots <<<"$after")" = "$(jq -c .keyslots <<<"$dump")" ] || fail "the passphrase change rewrote the keyslot"
+[ "$(jq -c .keyslots <<<"$after")" = "$(jq -c .keyslots <<<"$dump")" ] || fail "the wrap key change rewrote the keyslot"
 
 log "a clone into a plain class is refused, one in the same namespace and class opens"
 pvc "$NS_A" leak "$SC_PLAIN" Block block

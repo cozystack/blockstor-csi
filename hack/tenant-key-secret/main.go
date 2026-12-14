@@ -3,8 +3,12 @@
 
 // Command tenant-key-secret writes the data of a tenant key Secret for tests,
 // playing the part of the API that owns the keys: one file per data key in
-// -out, ready for kubectl create secret --from-file. The KEK comes from -kek,
-// so a test can wrap the same KEK again under a new passphrase.
+// -out, ready for kubectl create secret --from-file. The KEK comes from -kek
+// and is wrapped under a fresh random wrap key on every run, so running it
+// again for the same KEK is what a change of the tenant's secret looks like
+// to the node. The real API also writes "salt" and "wrap", which record how
+// it derived the wrap key; the node plugin reads neither, so they are left
+// out here.
 package main
 
 import (
@@ -21,20 +25,19 @@ import (
 func main() {
 	kekFile := flag.String("kek", "", "file holding the 32-byte KEK")
 	kekID := flag.String("kek-id", "", "ID of the KEK")
-	passFile := flag.String("passphrase-file", "", "file holding the passphrase")
 	out := flag.String("out", "", "directory to write one file per Secret data key into")
 
 	flag.Parse()
 
-	if err := run(*kekFile, *kekID, *passFile, *out); err != nil {
+	if err := run(*kekFile, *kekID, *out); err != nil {
 		fmt.Fprintln(os.Stderr, "tenant-key-secret:", err)
 		os.Exit(1)
 	}
 }
 
-func run(kekFile, kekID, passFile, out string) error {
-	if kekFile == "" || kekID == "" || passFile == "" || out == "" {
-		return fmt.Errorf("-kek, -kek-id, -passphrase-file and -out are required")
+func run(kekFile, kekID, out string) error {
+	if kekFile == "" || kekID == "" || out == "" {
+		return fmt.Errorf("-kek, -kek-id and -out are required")
 	}
 
 	kek, err := os.ReadFile(kekFile)
@@ -42,20 +45,14 @@ func run(kekFile, kekID, passFile, out string) error {
 		return err
 	}
 
-	pass, err := os.ReadFile(passFile)
-	if err != nil {
+	defer clear(kek)
+
+	wk := make([]byte, luks.KEKSize)
+	if _, err := rand.Read(wk); err != nil {
 		return err
 	}
 
-	salt := make([]byte, 32)
-	if _, err := rand.Read(salt); err != nil {
-		return err
-	}
-
-	wk, err := luks.WrapKey(luks.WrapPassphrase, pass, salt)
-	if err != nil {
-		return err
-	}
+	defer clear(wk)
 
 	wrapped, err := luks.Wrap(wk, kek, kekID)
 	if err != nil {
@@ -65,9 +62,7 @@ func run(kekFile, kekID, passFile, out string) error {
 	data := map[string]string{
 		luks.SecretKeyKEKID:      kekID,
 		luks.SecretKeyWrappedKEK: wrapped,
-		luks.SecretKeySalt:       base64.StdEncoding.EncodeToString(salt),
-		luks.SecretKeyWrap:       luks.WrapPassphrase,
-		luks.SecretKeyPassphrase: string(pass),
+		luks.SecretKeyWrapKey:    base64.StdEncoding.EncodeToString(wk),
 	}
 
 	// Check the result the way the node plugin reads it.
