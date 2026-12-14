@@ -255,6 +255,7 @@ func (d *Driver) planEncryption(ctx context.Context, req *csi.CreateVolumeReques
 	if mode == volume.EncryptionTenantKey {
 		if err := d.checkTenantKeyClass(ctx, pvcNamespace, pvcName); err != nil {
 			var invalid *invalidClassError
+
 			if errors.As(err, &invalid) {
 				return nil, refuse(codes.InvalidArgument, ReasonInvalidTenantKeyClass, req, "%v", err)
 			}

@@ -114,10 +114,12 @@ func TestKEKFromSecretRejects(t *testing.T) {
 		"wrapped-kek truncated":  func(m map[string]string) { m["wrapped-kek"] = goldenPassWrapped[:20] },
 		"old shape, passphrase": func(m map[string]string) {
 			delete(m, "wrap-key")
+
 			m["passphrase"] = "correct horse battery staple"
 		},
 		"old shape, raw key": func(m map[string]string) {
 			delete(m, "wrap-key")
+
 			m["wrap"] = "raw-key"
 			m["raw-key"] = "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8="
 		},

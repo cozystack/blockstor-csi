@@ -944,6 +944,7 @@ func TestStageRefusesASecretWithoutAWrapKey(t *testing.T) {
 	e := newNodeEnv(t, luks.PhaseNew)
 	secret := keySecret()
 	delete(secret, "wrap-key")
+
 	secret["wrap"] = "raw-key"
 	secret["salt"] = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
 	secret["raw-key"] = "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8="
