@@ -33,6 +33,17 @@ allowVolumeExpansion: true
 
 The driver reads only the parameters; the label is for discovery by UIs and integrators. CreateVolume refuses (`InvalidArgument`) a tenant-key class whose node-stage Secret namespace is anything but `${pvc.namespace}`, one without a node-stage Secret, `luks` in the layer list, ReadWriteMany filesystem volumes and consistency groups, and any value of `blockstor.cozystack.io/encryption` other than `tenant-key` and `raw-ciphertext`. It needs `--extra-create-metadata` on external-provisioner (`FailedPrecondition` otherwise).
 
+The message of each such refusal starts with a stable reason word and a colon, `<Reason>: <message>`; external-provisioner copies it into the claim's `ProvisioningFailed` event, so tools can match on the word. The gRPC codes are unchanged.
+
+| Reason | Code | When |
+|---|---|---|
+| `KeyBoundary` | `InvalidArgument` | a block clone or restore whose source and target differ in encryption mode or key namespace |
+| `SourceEncryptionUnknown` | `FailedPrecondition` | the driver cannot tell whether the source is encrypted |
+| `EncryptionNotEnabled` | `FailedPrecondition` | the class asks for a mode this driver does not run |
+| `InvalidTenantKeyClass` | `InvalidArgument` | no node-stage Secret, a fixed Secret namespace, or `luks` in the layer list |
+| `UnsupportedAccessMode` | `InvalidArgument` | a ReadWriteMany filesystem volume, or a raw-ciphertext filesystem volume |
+| `PVCNamespaceMissing` | `FailedPrecondition` | external-provisioner runs without `--extra-create-metadata` |
+
 A class with `layerList: storage` works the same way: LUKS opens above the zvol or LV the storage layer hands out, under the same rules. Only the check whether another node holds the volume differs, since there is no DRBD to ask.
 
 `blockstor.cozystack.io/encryption: raw-ciphertext` makes a class for block copies of tenant-key volumes that are staged without opening LUKS, for backups; see below.
