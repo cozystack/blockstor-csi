@@ -916,10 +916,32 @@ func TestStageRefusesAnotherKey(t *testing.T) {
 func TestStageRefusesAWrongWrappingSecret(t *testing.T) {
 	e := newNodeEnv(t, luks.PhaseNew)
 	secret := keySecret()
-	secret["raw-key"] = "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA="
+	secret["wrap-key"] = "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA="
 
 	_, err := e.d.NodeStageVolume(context.Background(), stageReq(secret, false))
 	wantCode(t, err, codes.FailedPrecondition)
+
+	if e.host.Count("luksFormat") != 0 {
+		t.Fatal("formatted without a key")
+	}
+}
+
+// The Secret shape before the wrap key was stored carried the tenant's own
+// passphrase or raw key. The node never derives a wrap key, so it refuses it.
+func TestStageRefusesASecretWithoutAWrapKey(t *testing.T) {
+	e := newNodeEnv(t, luks.PhaseNew)
+	secret := keySecret()
+	delete(secret, "wrap-key")
+	secret["wrap"] = "raw-key"
+	secret["salt"] = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+	secret["raw-key"] = "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8="
+
+	_, err := e.d.NodeStageVolume(context.Background(), stageReq(secret, false))
+	wantCode(t, err, codes.FailedPrecondition)
+
+	if !strings.Contains(err.Error(), "wrap-key") {
+		t.Fatalf("err = %v", err)
+	}
 
 	if e.host.Count("luksFormat") != 0 {
 		t.Fatal("formatted without a key")

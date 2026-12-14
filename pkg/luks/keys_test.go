@@ -15,76 +15,43 @@ import (
 	"github.com/piraeusdatastore/linstor-csi/pkg/luks"
 )
 
-// Golden vectors shared with the API that writes the Secret: salt 00..1f,
-// KEK a0..bf, raw key 40..5f, KEK ID "kek-golden-1", an all-zero nonce. The
-// HKDF and AES-GCM values were checked against Python's hmac and
-// cryptography modules.
+// Golden vectors shared with the API that writes the Secret: KEK a0..bf, KEK
+// ID "kek-golden-1", an all-zero nonce. The API derived the two wrap keys
+// from salt 00..1f with Argon2id over the passphrase "correct horse battery
+// staple" and with HKDF-SHA256 over the raw key 40..5f; the node only ever
+// sees the result. The AES-GCM values were checked against Python's
+// cryptography module.
 const (
-	goldenSalt       = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
-	goldenRawKey     = "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8="
-	goldenPassphrase = "correct horse battery staple"
-	goldenKEKID      = "kek-golden-1"
-	goldenKEK        = "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+	goldenKEKID = "kek-golden-1"
+	goldenKEK   = "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
 
-	goldenPassWrapKey = "0b220637b2f1ea0425e3c3e4ea5c5c14fd91b0f26b5726839a04f2e387f75f73"
+	goldenPassWrapKey = "CyIGN7Lx6gQl48Pk6lxcFP2RsPJrVyaDmgTy44f3X3M="
 	goldenPassWrapped = "AAAAAAAAAAAAAAAAUbbs/e7iUH1YXaIXWQGpeU7oqR5nsMQepeKW5Sx2OnnwkqxS3eDa7rey1ZJ23g6p"
-	goldenRawWrapKey  = "badabc0cff2969ca6e5a99e3c620799d58ae6ab0ac6f138d54a757969cdc56fa"
+	goldenRawWrapKey  = "utq8DP8pacpuWpnjxiB5nViuarCsbxONVKdXlpzcVvo="
 	goldenRawWrapped  = "AAAAAAAAAAAAAAAAywQIMSjCO2Q3vV/LK/RcyXC4PF1kZWF+Zi1qEJ3oVbW00BZ2LjrCzC1QgSNgxptZ"
 )
-
-func b64(t *testing.T, s string) []byte {
-	t.Helper()
-
-	b, err := base64.StdEncoding.DecodeString(s)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	return b
-}
 
 func passphraseSecret() map[string]string {
 	return map[string]string{
 		"kek-id":      goldenKEKID,
 		"wrapped-kek": goldenPassWrapped,
-		"salt":        goldenSalt,
+		"salt":        "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
 		"wrap":        "passphrase",
-		"passphrase":  goldenPassphrase,
-	}
-}
-
-func rawKeySecret() map[string]string {
-	return map[string]string{
-		"kek-id":      goldenKEKID,
-		"wrapped-kek": goldenRawWrapped,
-		"salt":        goldenSalt,
-		"wrap":        "raw-key",
-		"raw-key":     goldenRawKey,
-	}
-}
-
-func TestWrapKeyGolden(t *testing.T) {
-	for _, tc := range []struct {
-		method, want string
-		secret       []byte
-	}{
-		{"passphrase", goldenPassWrapKey, []byte(goldenPassphrase)},
-		{"raw-key", goldenRawWrapKey, b64(t, goldenRawKey)},
-	} {
-		got, err := luks.WrapKey(tc.method, tc.secret, b64(t, goldenSalt))
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		if hex.EncodeToString(got) != tc.want {
-			t.Fatalf("%s: wrapKey = %x, want %s", tc.method, got, tc.want)
-		}
+		"wrap-key":    goldenPassWrapKey,
 	}
 }
 
 func TestKEKFromSecretGolden(t *testing.T) {
-	for name, data := range map[string]map[string]string{"passphrase": passphraseSecret(), "raw-key": rawKeySecret()} {
-		kek, err := luks.KEKFromSecret(data)
+	for name, tc := range map[string]struct{ wrapKey, wrapped string }{
+		"passphrase": {goldenPassWrapKey, goldenPassWrapped},
+		"raw-key":    {goldenRawWrapKey, goldenRawWrapped},
+	} {
+		// The wrap key and the wrapped KEK alone are enough.
+		kek, err := luks.KEKFromSecret(map[string]string{
+			"kek-id":      goldenKEKID,
+			"wrapped-kek": tc.wrapped,
+			"wrap-key":    tc.wrapKey,
+		})
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -92,6 +59,16 @@ func TestKEKFromSecretGolden(t *testing.T) {
 		if kek.ID != goldenKEKID || hex.EncodeToString(kek.Key()) != goldenKEK {
 			t.Fatalf("%s: KEK %s = %x", name, kek.ID, kek.Key())
 		}
+	}
+}
+
+func TestKEKFromSecretIgnoresHowTheWrapKeyWasDerived(t *testing.T) {
+	data := passphraseSecret()
+	data["wrap"] = "kms"
+	data["salt"] = "!!"
+
+	if _, err := luks.KEKFromSecret(data); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -114,9 +91,9 @@ func TestWrapRoundTrip(t *testing.T) {
 	}
 }
 
-func TestSaltAcceptsUnpaddedBase64(t *testing.T) {
+func TestWrapKeyAcceptsUnpaddedBase64(t *testing.T) {
 	data := passphraseSecret()
-	data["salt"] = strings.TrimRight(goldenSalt, "=")
+	data["wrap-key"] = strings.TrimRight(goldenPassWrapKey, "=")
 
 	if _, err := luks.KEKFromSecret(data); err != nil {
 		t.Fatal(err)
@@ -125,22 +102,25 @@ func TestSaltAcceptsUnpaddedBase64(t *testing.T) {
 
 func TestKEKFromSecretRejects(t *testing.T) {
 	for name, mutate := range map[string]func(map[string]string){
-		"nothing delivered":         func(m map[string]string) { clear(m) },
-		"no kek-id":                 func(m map[string]string) { delete(m, "kek-id") },
-		"bad kek-id":                func(m map[string]string) { m["kek-id"] = "../x" },
-		"raw salt bytes":            func(m map[string]string) { m["salt"] = strings.Repeat("\xff", 32) },
-		"short salt":                func(m map[string]string) { m["salt"] = base64.StdEncoding.EncodeToString([]byte("short")) },
-		"unknown wrap":              func(m map[string]string) { m["wrap"] = "kms" },
-		"no wrap":                   func(m map[string]string) { delete(m, "wrap") },
-		"passphrase missing":        func(m map[string]string) { delete(m, "passphrase") },
-		"empty passphrase":          func(m map[string]string) { m["passphrase"] = "" },
-		"both secrets":              func(m map[string]string) { m["raw-key"] = goldenRawKey },
-		"wrong passphrase":          func(m map[string]string) { m["passphrase"] = "wrong" },
-		"wrapped under another id":  func(m map[string]string) { m["kek-id"] = "kek-golden-2" },
-		"wrapped-kek not base64":    func(m map[string]string) { m["wrapped-kek"] = "!!" },
-		"wrapped-kek truncated":     func(m map[string]string) { m["wrapped-kek"] = goldenPassWrapped[:20] },
-		"raw-key method, no key":    func(m map[string]string) { m["wrap"] = "raw-key" },
-		"raw-key of the wrong size": func(m map[string]string) { m["wrap"] = "raw-key"; delete(m, "passphrase"); m["raw-key"] = "AAAA" },
+		"nothing delivered":      func(m map[string]string) { clear(m) },
+		"no kek-id":              func(m map[string]string) { delete(m, "kek-id") },
+		"bad kek-id":             func(m map[string]string) { m["kek-id"] = "../x" },
+		"no wrap-key":            func(m map[string]string) { delete(m, "wrap-key") },
+		"wrap-key not base64":    func(m map[string]string) { m["wrap-key"] = strings.Repeat("\xff", 32) },
+		"short wrap-key":         func(m map[string]string) { m["wrap-key"] = base64.StdEncoding.EncodeToString([]byte("short")) },
+		"wrong wrap-key":         func(m map[string]string) { m["wrap-key"] = goldenRawWrapKey },
+		"wrapped under other id": func(m map[string]string) { m["kek-id"] = "kek-golden-2" },
+		"wrapped-kek not base64": func(m map[string]string) { m["wrapped-kek"] = "!!" },
+		"wrapped-kek truncated":  func(m map[string]string) { m["wrapped-kek"] = goldenPassWrapped[:20] },
+		"old shape, passphrase": func(m map[string]string) {
+			delete(m, "wrap-key")
+			m["passphrase"] = "correct horse battery staple"
+		},
+		"old shape, raw key": func(m map[string]string) {
+			delete(m, "wrap-key")
+			m["wrap"] = "raw-key"
+			m["raw-key"] = "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8="
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			data := passphraseSecret()
@@ -151,15 +131,17 @@ func TestKEKFromSecretRejects(t *testing.T) {
 				t.Fatalf("err = %v", err)
 			}
 
-			if strings.Contains(err.Error(), goldenPassphrase) || strings.Contains(err.Error(), goldenSalt) {
-				t.Fatalf("the error leaks Secret data: %v", err)
+			for _, v := range data {
+				if len(v) >= 8 && strings.Contains(err.Error(), v) && v != goldenKEKID {
+					t.Fatalf("the error leaks Secret data: %v", err)
+				}
 			}
 		})
 	}
 }
 
 func TestKEKNeverPrintsKey(t *testing.T) {
-	kek, err := luks.KEKFromSecret(rawKeySecret())
+	kek, err := luks.KEKFromSecret(passphraseSecret())
 	if err != nil {
 		t.Fatal(err)
 	}

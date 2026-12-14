@@ -13,8 +13,8 @@
 // against a fake cryptsetup.
 //
 // Every volume has exactly one keyslot, opened with the KEK as its key file.
-// The KEK never changes while the tenant key exists: a new passphrase re-wraps
-// the KEK in the Secret and touches no header. Deleting the Secret deletes the
+// The KEK never changes while the tenant key exists: a new tenant secret
+// re-wraps the KEK under a new wrap key in the Secret and touches no header. Deleting the Secret deletes the
 // only copy of the KEK.
 //
 // Safety rules, in the order they are checked:

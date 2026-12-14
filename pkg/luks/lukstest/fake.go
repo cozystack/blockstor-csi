@@ -262,16 +262,9 @@ func (s *MemStore) Phases() []luks.Phase {
 	return out
 }
 
-// Secret returns tenant key Secret data that unwraps to kek, wrapped with a
-// raw key so tests skip Argon2id.
+// Secret returns tenant key Secret data that unwraps to kek.
 func Secret(kekID string, kek []byte) map[string]string {
-	raw := []byte("0123456789abcdef0123456789abcdef")
-	salt := []byte("fedcba9876543210fedcba9876543210")
-
-	wk, err := luks.WrapKey(luks.WrapRawKey, raw, salt)
-	if err != nil {
-		panic(err)
-	}
+	wk := []byte("0123456789abcdef0123456789abcdef")
 
 	wrapped, err := luks.Wrap(wk, kek, kekID)
 	if err != nil {
@@ -281,8 +274,6 @@ func Secret(kekID string, kek []byte) map[string]string {
 	return map[string]string{
 		luks.SecretKeyKEKID:      kekID,
 		luks.SecretKeyWrappedKEK: wrapped,
-		luks.SecretKeySalt:       base64.StdEncoding.EncodeToString(salt),
-		luks.SecretKeyWrap:       luks.WrapRawKey,
-		luks.SecretKeyRawKey:     base64.StdEncoding.EncodeToString(raw),
+		luks.SecretKeyWrapKey:    base64.StdEncoding.EncodeToString(wk),
 	}
 }

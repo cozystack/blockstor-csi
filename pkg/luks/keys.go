@@ -6,20 +6,21 @@ package luks
 import (
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/hkdf"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"regexp"
-
-	"golang.org/x/crypto/argon2"
 )
 
 // Data keys of the tenant key Secret. kubelet hands a node-stage Secret to the
 // plugin as a map of strings that must be valid UTF-8, so every binary value
 // is base64 text.
+//
+// The API that owns the keys also writes "salt" and "wrap": they record how
+// it derived the wrap key from the tenant's passphrase or raw key, which it
+// then discards. The node plugin needs neither; it never sees the tenant's
+// secret and never derives anything.
 const (
 	// SecretKeyKEKID is the stable ID of the key-encryption key. It never
 	// changes while the key exists.
@@ -27,42 +28,12 @@ const (
 	// SecretKeyWrappedKEK is base64 of nonce || AES-256-GCM(wrapKey, KEK),
 	// with the KEK ID as additional data.
 	SecretKeyWrappedKEK = "wrapped-kek"
-	// SecretKeySalt is base64 of the random salt wrapKey is derived with.
-	SecretKeySalt = "salt"
-	// SecretKeyWrap names how wrapKey is derived: WrapPassphrase or WrapRawKey.
-	SecretKeyWrap = "wrap"
-	// SecretKeyPassphrase is the passphrase of WrapPassphrase, as UTF-8 text.
-	SecretKeyPassphrase = "passphrase"
-	// SecretKeyRawKey is base64 of the 32-byte key of WrapRawKey.
-	SecretKeyRawKey = "raw-key"
+	// SecretKeyWrapKey is base64 of the 32-byte key that wraps the KEK.
+	SecretKeyWrapKey = "wrap-key"
 )
 
-// Wrapping methods.
-const (
-	// WrapPassphrase: wrapKey = Argon2id(passphrase, salt) with the
-	// parameters below. Changing them takes a new method name: the node gets
-	// the Secret's data, never its annotations.
-	WrapPassphrase = "passphrase"
-	// WrapRawKey: wrapKey = HKDF-SHA256(raw key, salt, HKDFInfoWrap).
-	WrapRawKey = "raw-key"
-)
-
-// Argon2id parameters of WrapPassphrase: 3 passes over 64 MiB, 4 lanes.
-const (
-	Argon2Time      = 3
-	Argon2MemoryKiB = 64 * 1024
-	Argon2Threads   = 4
-)
-
-// HKDFInfoWrap binds a WrapRawKey wrapKey to this scheme and its version.
-const HKDFInfoWrap = "cozystack.io/tenant-kek-wrap/v1"
-
-// KEKSize is the size of the KEK, of wrapKey and of a raw key, in bytes.
+// KEKSize is the size of the KEK and of the wrap key, in bytes.
 const KEKSize = 32
-
-// MinSaltSize is the shortest salt accepted, decoded. cozystack-api writes 32
-// bytes.
-const MinSaltSize = 16
 
 const gcmNonceSize = 12
 
@@ -72,9 +43,9 @@ var kekIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 // canonical shape. Its message never contains Secret data.
 var ErrInvalidSecret = errors.New("invalid tenant key secret")
 
-// ErrUnwrap is returned when the wrapping secret in the Secret does not
-// unwrap its KEK: the Secret is inconsistent or was tampered with.
-var ErrUnwrap = errors.New("the wrapping secret does not unwrap the key")
+// ErrUnwrap is returned when the wrap key in the Secret does not unwrap its
+// KEK: the Secret is inconsistent or was tampered with.
+var ErrUnwrap = errors.New("the wrap key does not unwrap the key")
 
 // KEK is an unwrapped key-encryption key: the key file of a volume's only
 // keyslot. It never prints its key.
@@ -105,26 +76,6 @@ func decodeBase64(s string) ([]byte, error) {
 	}
 
 	return base64.RawStdEncoding.DecodeString(s)
-}
-
-// WrapKey derives the key that wraps the KEK.
-func WrapKey(method string, secret, salt []byte) ([]byte, error) {
-	switch method {
-	case WrapPassphrase:
-		if len(secret) == 0 {
-			return nil, fmt.Errorf("%w: the passphrase is empty", ErrInvalidSecret)
-		}
-
-		return argon2.IDKey(secret, salt, Argon2Time, Argon2MemoryKiB, Argon2Threads, KEKSize), nil
-	case WrapRawKey:
-		if len(secret) != KEKSize {
-			return nil, fmt.Errorf("%w: the raw key must be %d bytes", ErrInvalidSecret, KEKSize)
-		}
-
-		return hkdf.Key(sha256.New, secret, salt, HKDFInfoWrap, KEKSize)
-	default:
-		return nil, fmt.Errorf("%w: unknown %q method", ErrInvalidSecret, SecretKeyWrap)
-	}
 }
 
 func newGCM(key []byte) (cipher.AEAD, error) {
@@ -188,45 +139,15 @@ func KEKFromSecret(data map[string]string) (*KEK, error) {
 		return nil, fmt.Errorf("%w: %q is missing or not a valid key ID", ErrInvalidSecret, SecretKeyKEKID)
 	}
 
-	salt, err := decodeBase64(data[SecretKeySalt])
-	if err != nil || len(salt) < MinSaltSize {
-		return nil, fmt.Errorf("%w: %q must be base64 of at least %d bytes", ErrInvalidSecret, SecretKeySalt, MinSaltSize)
+	encoded, ok := data[SecretKeyWrapKey]
+	if !ok {
+		return nil, fmt.Errorf("%w: %q is missing; the key's owner must write it again", ErrInvalidSecret, SecretKeyWrapKey)
 	}
 
-	_, hasPass := data[SecretKeyPassphrase]
-	_, hasRaw := data[SecretKeyRawKey]
-
-	if hasPass && hasRaw {
-		return nil, fmt.Errorf("%w: it holds both %q and %q", ErrInvalidSecret, SecretKeyPassphrase, SecretKeyRawKey)
-	}
-
-	var secret []byte
-
-	switch method := data[SecretKeyWrap]; method {
-	case WrapPassphrase:
-		if !hasPass {
-			return nil, fmt.Errorf("%w: %q is missing", ErrInvalidSecret, SecretKeyPassphrase)
-		}
-
-		secret = []byte(data[SecretKeyPassphrase])
-	case WrapRawKey:
-		if !hasRaw {
-			return nil, fmt.Errorf("%w: %q is missing", ErrInvalidSecret, SecretKeyRawKey)
-		}
-
-		secret, err = decodeBase64(data[SecretKeyRawKey])
-		if err != nil {
-			return nil, fmt.Errorf("%w: %q is not base64", ErrInvalidSecret, SecretKeyRawKey)
-		}
-	default:
-		return nil, fmt.Errorf("%w: %q must be %q or %q", ErrInvalidSecret, SecretKeyWrap, WrapPassphrase, WrapRawKey)
-	}
-
-	defer clear(secret)
-
-	wrapKey, err := WrapKey(data[SecretKeyWrap], secret, salt)
-	if err != nil {
-		return nil, err
+	wrapKey, err := decodeBase64(encoded)
+	if err != nil || len(wrapKey) != KEKSize {
+		clear(wrapKey)
+		return nil, fmt.Errorf("%w: %q must be base64 of %d bytes", ErrInvalidSecret, SecretKeyWrapKey, KEKSize)
 	}
 
 	defer clear(wrapKey)
