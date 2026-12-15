@@ -243,7 +243,7 @@ func luksStatusError(method, volID string, err error) error {
 
 	switch {
 	case errors.Is(err, luks.ErrPrecondition), errors.Is(err, luks.ErrNoKey),
-		errors.Is(err, luks.ErrInvalidSecret), errors.Is(err, luks.ErrUnwrap),
+		errors.Is(err, luks.ErrInvalidSecret),
 		errors.Is(err, luks.ErrNotStaged):
 		code = codes.FailedPrecondition
 	case errors.Is(err, luks.ErrInProgress), errors.Is(err, luks.ErrNotExclusive):

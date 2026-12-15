@@ -925,39 +925,40 @@ func TestStageRefusesAnotherKey(t *testing.T) {
 	}
 }
 
-func TestStageRefusesAWrongWrappingSecret(t *testing.T) {
-	e := newNodeEnv(t, luks.PhaseNew)
-	secret := keySecret()
-	secret["wrap-key"] = "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA="
+// Only kek-id and kek are read; earlier shapes that carried a wrapped KEK
+// are refused, never formatted with something else.
+func TestStageRefusesASecretWithoutAKEK(t *testing.T) {
+	for name, secret := range map[string]map[string]string{
+		"wrapped kek with a wrap key": {
+			"kek-id":      "k1",
+			"wrapped-kek": "AAAAAAAAAAAAAAAAUbbs/e7iUH1YXaIXWQGpeU7oqR5nsMQepeKW5Sx2OnnwkqxS3eDa7rey1ZJ23g6p",
+			"wrap-key":    "CyIGN7Lx6gQl48Pk6lxcFP2RsPJrVyaDmgTy44f3X3M=",
+			"salt":        "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+			"wrap":        "passphrase",
+		},
+		"wrapped kek with a raw key": {
+			"kek-id":      "k1",
+			"wrapped-kek": "AAAAAAAAAAAAAAAAywQIMSjCO2Q3vV/LK/RcyXC4PF1kZWF+Zi1qEJ3oVbW00BZ2LjrCzC1QgSNgxptZ",
+			"raw-key":     "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=",
+			"salt":        "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+			"wrap":        "raw-key",
+		},
+		"kek of the wrong size": {"kek-id": "k1", "kek": "AAAA"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newNodeEnv(t, luks.PhaseNew)
 
-	_, err := e.d.NodeStageVolume(context.Background(), stageReq(secret, false))
-	wantCode(t, err, codes.FailedPrecondition)
+			_, err := e.d.NodeStageVolume(context.Background(), stageReq(secret, false))
+			wantCode(t, err, codes.FailedPrecondition)
 
-	if e.host.Count("luksFormat") != 0 {
-		t.Fatal("formatted without a key")
-	}
-}
+			if !strings.Contains(err.Error(), `"kek"`) {
+				t.Fatalf("err = %v", err)
+			}
 
-// The Secret shape before the wrap key was stored carried the tenant's own
-// passphrase or raw key. The node never derives a wrap key, so it refuses it.
-func TestStageRefusesASecretWithoutAWrapKey(t *testing.T) {
-	e := newNodeEnv(t, luks.PhaseNew)
-	secret := keySecret()
-	delete(secret, "wrap-key")
-
-	secret["wrap"] = "raw-key"
-	secret["salt"] = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
-	secret["raw-key"] = "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8="
-
-	_, err := e.d.NodeStageVolume(context.Background(), stageReq(secret, false))
-	wantCode(t, err, codes.FailedPrecondition)
-
-	if !strings.Contains(err.Error(), "wrap-key") {
-		t.Fatalf("err = %v", err)
-	}
-
-	if e.host.Count("luksFormat") != 0 {
-		t.Fatal("formatted without a key")
+			if e.host.Count("luksFormat") != 0 {
+				t.Fatal("formatted without a key")
+			}
+		})
 	}
 }
 

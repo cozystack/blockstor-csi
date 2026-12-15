@@ -262,18 +262,10 @@ func (s *MemStore) Phases() []luks.Phase {
 	return out
 }
 
-// Secret returns tenant key Secret data that unwraps to kek.
+// Secret returns tenant key Secret data that holds kek.
 func Secret(kekID string, kek []byte) map[string]string {
-	wk := []byte("0123456789abcdef0123456789abcdef")
-
-	wrapped, err := luks.Wrap(wk, kek, kekID)
-	if err != nil {
-		panic(err)
-	}
-
 	return map[string]string{
-		luks.SecretKeyKEKID:      kekID,
-		luks.SecretKeyWrappedKEK: wrapped,
-		luks.SecretKeyWrapKey:    base64.StdEncoding.EncodeToString(wk),
+		luks.SecretKeyKEKID: kekID,
+		luks.SecretKeyKEK:   base64.StdEncoding.EncodeToString(kek),
 	}
 }

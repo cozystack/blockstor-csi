@@ -6,16 +6,15 @@
 // ciphertext.
 //
 // The package knows nothing about LINSTOR, DRBD or Kubernetes. A caller hands
-// it a backing device, the key-encryption key (KEK) unwrapped from the Secret
-// kubelet delivered, a StateStore that survives restarts of the node plugin,
+// it a backing device, the key-encryption key (KEK) from the Secret kubelet
+// delivered, a StateStore that survives restarts of the node plugin,
 // and whether it is the only node holding the volume open. Everything that
 // runs a binary goes through an Executor, so the state machine is tested
 // against a fake cryptsetup.
 //
 // Every volume has exactly one keyslot, opened with the KEK as its key file.
-// The KEK never changes while the tenant key exists: a new tenant secret
-// re-wraps the KEK under a new wrap key in the Secret and touches no header. Deleting the Secret deletes the
-// only copy of the KEK.
+// The KEK never changes while the tenant key exists; a new key means a copy
+// into a new volume. Deleting the Secret deletes the only copy of the KEK.
 //
 // Safety rules, in the order they are checked:
 //

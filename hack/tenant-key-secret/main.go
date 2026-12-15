@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Cozystack Authors.
 
-// Command tenant-key-secret writes the data of a tenant key Secret for tests,
-// playing the part of the API that owns the keys: one file per data key in
-// -out, ready for kubectl create secret --from-file. The KEK comes from -kek
-// and is wrapped under a fresh random wrap key on every run, so running it
-// again for the same KEK is what a change of the tenant's secret looks like
-// to the node. The real API also writes "salt" and "wrap", which record how
-// it derived the wrap key; the node plugin reads neither, so they are left
-// out here.
+// Command tenant-key-secret writes the data of a new tenant key Secret for
+// tests: a random 32-byte KEK and its ID, one file per data key in -out,
+// ready for kubectl create secret --from-file.
 package main
 
 import (
@@ -23,46 +18,32 @@ import (
 )
 
 func main() {
-	kekFile := flag.String("kek", "", "file holding the 32-byte KEK")
 	kekID := flag.String("kek-id", "", "ID of the KEK")
 	out := flag.String("out", "", "directory to write one file per Secret data key into")
 
 	flag.Parse()
 
-	if err := run(*kekFile, *kekID, *out); err != nil {
+	if err := run(*kekID, *out); err != nil {
 		fmt.Fprintln(os.Stderr, "tenant-key-secret:", err)
 		os.Exit(1)
 	}
 }
 
-func run(kekFile, kekID, out string) error {
-	if kekFile == "" || kekID == "" || out == "" {
-		return fmt.Errorf("-kek, -kek-id and -out are required")
+func run(kekID, out string) error {
+	if kekID == "" || out == "" {
+		return fmt.Errorf("-kek-id and -out are required")
 	}
 
-	kek, err := os.ReadFile(kekFile)
-	if err != nil {
+	kek := make([]byte, luks.KEKSize)
+	if _, err := rand.Read(kek); err != nil {
 		return err
 	}
 
 	defer clear(kek)
 
-	wk := make([]byte, luks.KEKSize)
-	if _, err := rand.Read(wk); err != nil {
-		return err
-	}
-
-	defer clear(wk)
-
-	wrapped, err := luks.Wrap(wk, kek, kekID)
-	if err != nil {
-		return err
-	}
-
 	data := map[string]string{
-		luks.SecretKeyKEKID:      kekID,
-		luks.SecretKeyWrappedKEK: wrapped,
-		luks.SecretKeyWrapKey:    base64.StdEncoding.EncodeToString(wk),
+		luks.SecretKeyKEKID: kekID,
+		luks.SecretKeyKEK:   base64.StdEncoding.EncodeToString(kek),
 	}
 
 	// Check the result the way the node plugin reads it.

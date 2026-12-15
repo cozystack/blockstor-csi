@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # End-to-end check of tenant-key volumes on a real cluster that runs this
 # driver with the patched external-provisioner (the resolved-namespace
-# flags). It plays the part of cozystack-api by writing the key Secrets
-# itself, with hack/tenant-key-secret, so it needs Go. The CDI copies run
-# only where CDI is installed, the snapshot checks only with
+# flags). It writes the key Secrets itself with hack/tenant-key-secret,
+# standing in for whatever writes them in production, so it needs Go. The
+# CDI copies run only where CDI is installed, the snapshot checks only with
 # SNAPSHOT_CLASS set, the class without DRBD only with LOCAL_STORAGE_POOL
 # set.
 #
@@ -55,15 +55,12 @@ workdir=$(mktemp -d)
 repo=$(cd "$(dirname "$0")/.." && pwd)
 
 # key_secret NAMESPACE KEK_ID
-# Writes the Secret: the namespace's KEK, made on the first call and kept
-# for later ones, wrapped under a fresh random wrap key. Calling it again
-# is what a change of the tenant's secret looks like to the node.
-# Keys go through files, never argv.
+# Writes the namespace's key Secret with a new random KEK. The key goes
+# through files, never argv.
 key_secret() {
-  local ns=$1 id=$2 kek=$workdir/kek-$1 out=$workdir/secret-$1
-  [ -f "$kek" ] || head -c 32 /dev/urandom >"$kek"
+  local ns=$1 id=$2 out=$workdir/secret-$1
   rm -rf "$out"
-  (cd "$repo" && go run ./hack/tenant-key-secret -kek "$kek" -kek-id "$id" -out "$out")
+  (cd "$repo" && go run ./hack/tenant-key-secret -kek-id "$id" -out "$out")
   local args=() f
   for f in "$out"/*; do args+=("--from-file=$(basename "$f")=$f"); done
   k -n "$ns" create secret generic default.encryption-key --type=cozystack.io/encryption-key \
@@ -237,14 +234,6 @@ pod "$NS_B" early early Block "true"
 stays_pending "$NS_B" early 30
 key_secret "$NS_B" k1
 ready "$NS_B" early
-
-log "a new wrap key re-wraps the KEK and leaves the header alone"
-key_secret "$NS_A" k1
-k -n "$NS_A" delete pod block --wait=true
-pod "$NS_A" block block Block "true"
-ready "$NS_A" block
-after=$(node_exec "$NS_A" block "cryptsetup luksDump --dump-json-metadata \$($backing_device)")
-[ "$(jq -c .keyslots <<<"$after")" = "$(jq -c .keyslots <<<"$dump")" ] || fail "the wrap key change rewrote the keyslot"
 
 log "a clone into a plain class is refused, one in the same namespace and class opens"
 pvc "$NS_A" leak "$SC_PLAIN" Block block
