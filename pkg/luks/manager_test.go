@@ -173,7 +173,7 @@ func TestOpenExistingHeader(t *testing.T) {
 		t.Fatalf("result = %+v", res)
 	}
 
-	if !slices.Equal(e.host.Subcommands(), []string{"status", "luksUUID", "open"}) {
+	if !slices.Equal(e.host.Subcommands(), []string{"status", "luksUUID", "luksDump", "open"}) {
 		t.Fatalf("unexpected cryptsetup runs: %v", e.host.Subcommands())
 	}
 
@@ -432,5 +432,146 @@ func TestOpenExposesThePayloadSize(t *testing.T) {
 
 	if open := strings.Join(e.host.Args("open")[1], " "); !strings.Contains(open, "--size 2097160 ") {
 		t.Fatalf("open %q", open)
+	}
+}
+
+func wrapped(id, ciphertext string) *luks.KEKToken {
+	return &luks.KEKToken{KEKID: id, WrappedKEK: ciphertext}
+}
+
+func TestFormatRecordsTheWrappedKEK(t *testing.T) {
+	e := newEnv(t)
+	e.host.AddDev(testDev, "")
+	e.store.State = luks.State{Phase: luks.PhaseNew}
+
+	req := e.req(kek("k1", "p1"), true)
+	req.Token = wrapped("k1", "vault:v1:abc")
+
+	if _, err := e.m.Open(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := e.host.KEKToken(testDev); got == nil || *got != *req.Token {
+		t.Fatalf("token = %+v", got)
+	}
+
+	for _, c := range e.host.Calls {
+		if c.Args[0] == "token" && strings.Contains(string(c.Stdin), "p1") {
+			t.Fatal("the token carries the key")
+		}
+	}
+}
+
+func TestOpenWithoutTokenWritesNone(t *testing.T) {
+	e := newEnv(t)
+	e.host.AddDev(testDev, "")
+	e.store.State = luks.State{Phase: luks.PhaseNew}
+
+	if _, err := e.m.Open(context.Background(), e.req(kek("k1", "p1"), true)); err != nil {
+		t.Fatal(err)
+	}
+
+	if e.host.Count("token") != 0 {
+		t.Fatal("a key from the Secret as is needs no token")
+	}
+}
+
+func existingKMSVolume(t *testing.T, tok *luks.KEKToken) *env {
+	t.Helper()
+
+	e := newEnv(t)
+	d := e.host.AddDev(testDev, "crypto_LUKS")
+	d.UUID = "u-1"
+	d.Key = "p1"
+	d.Tokens = map[int]string{}
+
+	if tok != nil {
+		d.Tokens[3] = `{"type":"cozystack-kek","keyslots":[],"kek-id":"` + tok.KEKID + `","wrapped-kek":"` + tok.WrappedKEK + `"}`
+	}
+
+	e.store.State = luks.State{Phase: luks.PhaseReady, UUID: "u-1", KEKID: "k1"}
+
+	return e
+}
+
+func TestOpenRefreshesTheToken(t *testing.T) {
+	for name, tc := range map[string]struct {
+		old     *luks.KEKToken
+		imports int
+	}{
+		"same ciphertext": {old: wrapped("k1", "vault:v1:abc"), imports: 0},
+		"re-wrapped":      {old: wrapped("k1", "vault:v1:old"), imports: 1},
+		"no token yet":    {imports: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := existingKMSVolume(t, tc.old)
+			req := e.req(kek("k1", "p1"), true)
+			req.Token = wrapped("k1", "vault:v1:abc")
+
+			if _, err := e.m.Open(context.Background(), req); err != nil {
+				t.Fatal(err)
+			}
+
+			if e.host.Count("token") != tc.imports {
+				t.Fatalf("token imports = %d, want %d", e.host.Count("token"), tc.imports)
+			}
+
+			if got := e.host.KEKToken(testDev); *got != *req.Token {
+				t.Fatalf("token = %+v", got)
+			}
+
+			if tc.old != nil && len(e.host.Devs[testDev].Tokens) != 1 {
+				t.Fatalf("the token was added, not replaced: %v", e.host.Devs[testDev].Tokens)
+			}
+		})
+	}
+}
+
+func TestOpenRefusesAHeaderOfAnotherKEK(t *testing.T) {
+	e := existingKMSVolume(t, wrapped("k-other", "vault:v1:abc"))
+	e.store.State.KEKID = ""
+
+	req := e.req(kek("k1", "p1"), true)
+	req.Token = wrapped("k1", "vault:v1:abc")
+
+	_, err := e.m.Open(context.Background(), req)
+	if !errors.Is(err, luks.ErrNoKey) || !strings.Contains(err.Error(), "k-other") {
+		t.Fatalf("err = %v", err)
+	}
+
+	if e.host.Count("open") != 0 || e.host.Count("token") != 0 {
+		t.Fatalf("cryptsetup runs: %v", e.host.Subcommands())
+	}
+}
+
+func TestOpenWithTheWrongKeyLeavesTheToken(t *testing.T) {
+	e := existingKMSVolume(t, wrapped("k1", "vault:v1:old"))
+	e.host.Devs[testDev].Key = "another"
+
+	req := e.req(kek("k1", "p1"), true)
+	req.Token = wrapped("k1", "vault:v1:abc")
+
+	if _, err := e.m.Open(context.Background(), req); !errors.Is(err, luks.ErrNoKey) {
+		t.Fatalf("err = %v", err)
+	}
+
+	if e.host.Count("token") != 0 {
+		t.Fatal("a key that opens nothing rewrote the token")
+	}
+}
+
+func TestOpenClosesAgainWhenTheTokenCannotBeWritten(t *testing.T) {
+	e := existingKMSVolume(t, wrapped("k1", "vault:v1:old"))
+	e.host.Devs[testDev].FailTokenImport = true
+
+	req := e.req(kek("k1", "p1"), true)
+	req.Token = wrapped("k1", "vault:v1:abc")
+
+	if _, err := e.m.Open(context.Background(), req); err == nil {
+		t.Fatal("expected an error")
+	}
+
+	if _, open := e.host.Mappers[testName]; open {
+		t.Fatal("the mapper stayed open, so a retry would not write the token")
 	}
 }

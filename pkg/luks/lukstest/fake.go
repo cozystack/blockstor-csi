@@ -8,7 +8,9 @@ package lukstest
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +25,10 @@ type Dev struct {
 	// Key opens the only keyslot.
 	Key  string
 	Size int64
+	// Tokens are the LUKS2 tokens in the header, as JSON, by ID.
+	Tokens map[int]string
+	// FailTokenImport makes cryptsetup token import fail.
+	FailTokenImport bool
 }
 
 // Host implements luks.Executor with just enough of blkid, cryptsetup and
@@ -171,8 +177,28 @@ func (f *Host) cryptsetup(c luks.Command) (luks.CommandResult, error) {
 		d.Sig = "crypto_LUKS"
 		d.UUID = f.newUUID()
 		d.Key = key
+		d.Tokens = nil
 
 		return ok("")
+	case "luksDump":
+		d := f.Devs[last]
+		if d == nil || d.Sig != "crypto_LUKS" {
+			return exit(1, "not a LUKS device")
+		}
+
+		tokens := map[string]json.RawMessage{}
+		for id, t := range d.Tokens {
+			tokens[strconv.Itoa(id)] = json.RawMessage(t)
+		}
+
+		out, err := json.Marshal(map[string]any{"keyslots": map[string]any{"0": map[string]any{"type": "luks2"}}, "tokens": tokens})
+		if err != nil {
+			return exit(1, err.Error())
+		}
+
+		return ok(string(out))
+	case "token":
+		return f.tokenImport(args, c.Stdin)
 	case "open":
 		dev, name := args[len(args)-2], last
 		d := f.Devs[dev]
@@ -216,6 +242,74 @@ func (f *Host) cryptsetup(c luks.Command) (luks.CommandResult, error) {
 	}
 
 	return exit(1, "unsupported cryptsetup action "+sub)
+}
+
+func (f *Host) tokenImport(args []string, body []byte) (luks.CommandResult, error) {
+	d := f.Devs[args[len(args)-1]]
+	if d == nil || d.Sig != "crypto_LUKS" {
+		return exit(1, "not a LUKS device")
+	}
+
+	if args[1] != "import" || d.FailTokenImport {
+		return exit(1, "token action failed")
+	}
+
+	var tok struct {
+		Type     string   `json:"type"`
+		Keyslots []string `json:"keyslots"`
+	}
+
+	if err := json.Unmarshal(body, &tok); err != nil || tok.Type == "" || tok.Keyslots == nil {
+		return exit(1, "invalid token JSON")
+	}
+
+	if d.Tokens == nil {
+		d.Tokens = map[int]string{}
+	}
+
+	id := -1
+
+	if i := slices.Index(args, "--token-id"); i >= 0 {
+		n, err := strconv.Atoi(args[i+1])
+		if err != nil {
+			return exit(1, "bad token id")
+		}
+
+		if _, taken := d.Tokens[n]; taken && !slices.Contains(args, "--token-replace") {
+			return exit(1, "token in use")
+		}
+
+		id = n
+	} else {
+		for id = 0; ; id++ {
+			if _, taken := d.Tokens[id]; !taken {
+				break
+			}
+		}
+	}
+
+	d.Tokens[id] = string(body)
+
+	return ok(fmt.Sprintf("Token %d created.\n", id))
+}
+
+// KEKToken returns the cozystack-kek token in the header of dev, if any.
+func (f *Host) KEKToken(dev string) *luks.KEKToken {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	for _, t := range f.Devs[dev].Tokens {
+		var tok struct {
+			Type string `json:"type"`
+			luks.KEKToken
+		}
+
+		if json.Unmarshal([]byte(t), &tok) == nil && tok.Type == luks.TokenType {
+			return &tok.KEKToken
+		}
+	}
+
+	return nil
 }
 
 // MemStore is a luks.StateStore that keeps every saved state.

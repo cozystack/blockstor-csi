@@ -74,7 +74,11 @@ type Request struct {
 	// Device is the backing block device.
 	Device string
 	KEK    *KEK
-	Store  StateStore
+	// Token is the KMS-wrapped KEK to record in the header, nil for a KEK
+	// that came from the Secret as is. It is written on format, and replaced
+	// on open when the KMS re-wrapped the KEK since.
+	Token *KEKToken
+	Store StateStore
 	// PayloadBytes is the size the mapping exposes; 0 exposes everything
 	// behind the header. The storage rounds a device up in its own way, so
 	// without it a volume would show a little more than was asked for, and
@@ -258,6 +262,14 @@ func (m *Manager) format(ctx context.Context, req Request, st State) (Result, er
 		return Result{}, err
 	}
 
+	// Should this fail, the next stage finds a header with the volume still
+	// formatting, opens it and writes the token then.
+	if req.Token != nil {
+		if err := m.C.SetKEKToken(ctx, req.Device, -1, *req.Token); err != nil {
+			return Result{}, fmt.Errorf("failed to record the wrapped key in the header of %s: %w", req.Device, err)
+		}
+	}
+
 	st = State{Phase: PhaseFormatted, UUID: uuid, KEKID: req.KEK.ID}
 	if err := req.Store.Save(ctx, st); err != nil {
 		return Result{}, fmt.Errorf("failed to record the new header: %w", err)
@@ -284,11 +296,34 @@ func (m *Manager) openExisting(ctx context.Context, req Request, st State) (Resu
 		return Result{}, fmt.Errorf("%w: the volume is under key %s, the Secret holds key %s", ErrNoKey, st.KEKID, req.KEK.ID)
 	}
 
+	tok, tokID, err := m.C.KEKToken(ctx, req.Device)
+	if err != nil {
+		return Result{}, err
+	}
+
+	if tok != nil && tok.KEKID != req.KEK.ID {
+		return Result{}, fmt.Errorf("%w: the header of %s records key %s, the Secret holds key %s", ErrNoKey, req.Device, tok.KEKID, req.KEK.ID)
+	}
+
 	key := req.KEK.Key()
 	defer clear(key)
 
 	if err := m.C.Open(ctx, req.Device, req.Name, key, req.PayloadBytes); err != nil {
 		return Result{}, fmt.Errorf("failed to open %s: %w", req.Device, err)
+	}
+
+	// The token is touched only once the key has opened the header, so a
+	// Secret that does not match the volume never rewrites it.
+	if req.Token != nil && (tok == nil || *tok != *req.Token) {
+		if err := m.C.SetKEKToken(ctx, req.Device, tokID, *req.Token); err != nil {
+			// Closed again, so that the retry takes this path once more
+			// rather than finding the mapper open.
+			if cerr := m.C.Close(ctx, req.Name); cerr != nil {
+				err = fmt.Errorf("%w (and closing it again failed: %w)", err, cerr)
+			}
+
+			return Result{}, fmt.Errorf("failed to record the wrapped key in the header of %s: %w", req.Device, err)
+		}
 	}
 
 	next := State{Phase: PhaseReady, UUID: uuid, KEKID: req.KEK.ID}
