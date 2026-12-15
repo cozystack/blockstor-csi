@@ -24,9 +24,12 @@ IMAGE=${IMAGE:-busybox:1.37}
 TIMEOUT=${TIMEOUT:-300s}
 SNAPSHOT_CLASS=${SNAPSHOT_CLASS:-}
 LOCAL_STORAGE_POOL=${LOCAL_STORAGE_POOL:-}
+BAO_IMAGE=${BAO_IMAGE:-openbao/openbao:latest}
 
 NS_A=e2e-tenant-key-a
 NS_B=e2e-tenant-key-b
+NS_KMS=e2e-tenant-key-kms
+NS_BAO=e2e-tenant-key-openbao
 SC=e2e-tenant-key
 SC_PLAIN=e2e-tenant-key-plain
 SC_RAW=e2e-tenant-key-raw
@@ -41,7 +44,7 @@ fail() {
 }
 
 cleanup() {
-  k delete namespace "$NS_A" "$NS_B" --ignore-not-found --wait=true
+  k delete namespace "$NS_A" "$NS_B" "$NS_KMS" "$NS_BAO" --ignore-not-found --wait=true
   k delete storageclass "$SC" "$SC_PLAIN" "$SC_RAW" "$SC_LOCAL" --ignore-not-found
 }
 
@@ -148,6 +151,23 @@ node_exec() {
   csi=$(k -n "$CSI_NAMESPACE" get pods -l "$CSI_NODE_SELECTOR" --field-selector spec.nodeName="$node" -o jsonpath='{.items[0].metadata.name}')
   k -n "$CSI_NAMESPACE" exec "$csi" -c "$CSI_NODE_CONTAINER" -- env VOLUME="$handle" sh -c "$*"
 }
+
+# wait_event NAMESPACE POD REASON WORD: waits until an event of REASON on
+# the pod mentions WORD.
+wait_event() {
+  local i
+  for i in $(seq 60); do
+    if k -n "$1" get events --field-selector "involvedObject.name=$2,reason=$3" -o jsonpath='{.items[*].message}' | grep -q "$4"; then
+      return 0
+    fi
+    sleep 5
+  done
+  fail "no $3 event on $1/$2 mentioning $4 after $i tries"
+}
+
+# bao ARGS...: runs the OpenBao CLI in the dev server, as root, over its
+# local plain listener.
+bao() { k -n "$NS_BAO" exec -i openbao -- env BAO_ADDR=http://127.0.0.1:8200 BAO_TOKEN=root bao "$@"; }
 
 # Prints the DRBD device under the volume's mapper; expanded on the node.
 # shellcheck disable=SC2016
@@ -340,6 +360,93 @@ EOF
   raw=$(node_exec "$NS_A" local "dd if=\$($backing_device) bs=1M count=64 iflag=direct 2>/dev/null | grep -c $MARKER || true")
   [ "$raw" -eq 0 ] || fail "plaintext found on the storage device ($raw lines)"
 fi
+
+log "KMS key source: an OpenBao transit key wraps the KEK"
+k create namespace "$NS_BAO"
+k create namespace "$NS_KMS"
+k -n "$NS_BAO" apply -f - <<EOF
+apiVersion: v1
+kind: Service
+metadata: {name: openbao}
+spec:
+  selector: {app: openbao}
+  ports: [{port: 8201}]
+EOF
+bao_ip=$(k -n "$NS_BAO" get service openbao -o jsonpath='{.spec.clusterIP}')
+# The node plugin reaches the KMS at the service IP, this script through a
+# port-forward on localhost; one self-signed certificate serves both.
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=openbao \
+  -addext "subjectAltName=IP:$bao_ip,IP:127.0.0.1" -keyout "$workdir/bao.key" -out "$workdir/bao.crt" 2>/dev/null
+k -n "$NS_BAO" create secret tls openbao-tls --cert="$workdir/bao.crt" --key="$workdir/bao.key"
+k -n "$NS_BAO" create configmap openbao --from-literal=listener.hcl='listener "tcp" {
+  address       = "0.0.0.0:8201"
+  tls_cert_file = "/bao/tls/tls.crt"
+  tls_key_file  = "/bao/tls/tls.key"
+}'
+k -n "$NS_BAO" apply -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: openbao, labels: {app: openbao}}
+spec:
+  containers:
+  - name: openbao
+    image: $BAO_IMAGE
+    command: [bao, server, -dev, -dev-root-token-id=root, -config=/bao/config/listener.hcl]
+    ports: [{containerPort: 8201}]
+    readinessProbe: {tcpSocket: {port: 8201}}
+    volumeMounts:
+    - {name: tls, mountPath: /bao/tls}
+    - {name: config, mountPath: /bao/config}
+  volumes:
+  - {name: tls, secret: {secretName: openbao-tls}}
+  - {name: config, configMap: {name: openbao}}
+EOF
+ready "$NS_BAO" openbao
+bao secrets enable transit
+bao write -f transit/keys/tenant-kms
+printf 'path "transit/decrypt/tenant-kms" { capabilities = ["update"] }\n' | bao policy write decrypt-tenant-kms -
+token=$(bao token create -policy=decrypt-tenant-kms -format=json)
+jq -r .auth.client_token <<<"$token" >"$workdir/bao-decrypt"
+accessor=$(jq -r .auth.accessor <<<"$token")
+unset token
+printf root >"$workdir/bao-root"
+
+# The Secret writer wraps the KEK through a port-forward; the Secret then
+# gets the address the node plugin uses.
+k -n "$NS_BAO" port-forward service/openbao 18201:8201 >/dev/null &
+forward=$!
+for _ in $(seq 30); do
+  if (exec 3<>/dev/tcp/127.0.0.1/18201) 2>/dev/null; then break; fi
+  sleep 1
+done
+out=$workdir/secret-kms
+(cd "$repo" && go run ./hack/tenant-key-secret -kek-id kms1 -out "$out" \
+  -kms-address https://127.0.0.1:18201 -kms-key tenant-kms -kms-ca-file "$workdir/bao.crt" \
+  -kms-token-file "$workdir/bao-root" -kms-secret-token-file "$workdir/bao-decrypt")
+kill "$forward"
+printf 'https://%s:8201' "$bao_ip" >"$out/kms-address"
+args=()
+for f in "$out"/*; do args+=("--from-file=$(basename "$f")=$f"); done
+k -n "$NS_KMS" create secret generic default.encryption-key --type=cozystack.io/encryption-key "${args[@]}"
+wrapped=$(cat "$out/wrapped-kek")
+rm -rf "$out" "$workdir/bao-decrypt" "$workdir/bao-root"
+
+pvc "$NS_KMS" kms "$SC" Block
+pod "$NS_KMS" kms kms Block "true"
+ready "$NS_KMS" kms
+kms_dump=$(node_exec "$NS_KMS" kms "cryptsetup luksDump --dump-json-metadata \$($backing_device)")
+[ "$(jq -r '[.tokens[] | select(.type == "cozystack-kek")][0]["wrapped-kek"]' <<<"$kms_dump")" = "$wrapped" ] ||
+  fail "the header has no cozystack-kek token with the wrapped KEK"
+[ "$(jq '.keyslots | length' <<<"$kms_dump")" -eq 1 ] || fail "expected exactly one keyslot"
+
+log "revoking the KMS token locks the volume at its next stage"
+bao token revoke -accessor "$accessor"
+k -n "$NS_KMS" delete pod kms --wait=true
+# The next pod must stage again, not find the mapper still open.
+wait_event "$NS_KMS" kms TenantKeyVolumeClosed Closed
+pod "$NS_KMS" kms kms Block "true"
+wait_event "$NS_KMS" kms FailedMount KmsAccessDenied
+stays_pending "$NS_KMS" kms 10
 
 log "deleting the key locks the volumes once they close"
 k -n "$NS_A" delete secret default.encryption-key
