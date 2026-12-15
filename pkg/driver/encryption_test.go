@@ -229,6 +229,17 @@ func wantReason(t *testing.T, err error, code codes.Code, reason string) {
 	}
 }
 
+// wantStageReason checks a NodeStageVolume refusal like wantReason does.
+func wantStageReason(t *testing.T, err error, code codes.Code, reason string) {
+	t.Helper()
+
+	wantCode(t, err, code)
+
+	if msg := status.Convert(err).Message(); !strings.HasPrefix(msg, reason+": NodeStageVolume failed for ") {
+		t.Fatalf("message = %q, want it to start with %q", msg, reason+": ")
+	}
+}
+
 func TestPlanPlainVolume(t *testing.T) {
 	e := newTestEnv(t, nil)
 
@@ -818,7 +829,7 @@ func TestStageWithoutSecretTouchesNothing(t *testing.T) {
 	e := newNodeEnv(t, luks.PhaseNew)
 
 	_, err := e.d.NodeStageVolume(context.Background(), stageReq(nil, false))
-	wantCode(t, err, codes.FailedPrecondition)
+	wantStageReason(t, err, codes.FailedPrecondition, ReasonKeyMalformed)
 
 	if len(e.host.Calls) != 0 {
 		t.Fatalf("commands ran without a key: %v", e.host.Subcommands())
@@ -845,6 +856,11 @@ func TestStageRefusesVolumeNotProvisionedAsTenantKey(t *testing.T) {
 
 	_, err := e.d.NodeStageVolume(context.Background(), stageReq(keySecret(), false))
 	wantCode(t, err, codes.FailedPrecondition)
+
+	// Not a key problem, so no key reason.
+	if msg := status.Convert(err).Message(); !strings.HasPrefix(msg, "NodeStageVolume failed for ") {
+		t.Fatalf("message = %q", msg)
+	}
 }
 
 func TestStageWaitsForExclusiveAccess(t *testing.T) {
@@ -935,10 +951,26 @@ func TestStageRefusesAnotherKey(t *testing.T) {
 	d.Key = "old"
 
 	_, err := e.d.NodeStageVolume(context.Background(), stageReq(keySecret(), false))
-	wantCode(t, err, codes.FailedPrecondition)
+	wantStageReason(t, err, codes.FailedPrecondition, ReasonKeyMismatch)
 
 	if !strings.Contains(err.Error(), "k-old") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// A header whose keyslot the KEK does not open, under the same KEK ID or
+// before one was recorded.
+func TestStageRefusesAKeyThatOpensNoKeyslot(t *testing.T) {
+	for _, id := range []string{"k1", propUnset} {
+		e := newNodeEnv(t, luks.PhaseReady)
+		e.backend.props[testVolume][PropEncryptionKEKID] = id
+
+		d := e.host.Devs[testDevice]
+		d.Sig = "crypto_LUKS"
+		d.Key = "another key"
+
+		_, err := e.d.NodeStageVolume(context.Background(), stageReq(keySecret(), false))
+		wantStageReason(t, err, codes.FailedPrecondition, ReasonKeyMismatch)
 	}
 }
 
@@ -966,7 +998,7 @@ func TestStageRefusesASecretWithoutAKEK(t *testing.T) {
 			e := newNodeEnv(t, luks.PhaseNew)
 
 			_, err := e.d.NodeStageVolume(context.Background(), stageReq(secret, false))
-			wantCode(t, err, codes.FailedPrecondition)
+			wantStageReason(t, err, codes.FailedPrecondition, ReasonKeyMalformed)
 
 			if !strings.Contains(err.Error(), `"kek"`) {
 				t.Fatalf("err = %v", err)

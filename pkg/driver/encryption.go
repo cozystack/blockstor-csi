@@ -238,16 +238,35 @@ func (s *rdStateStore) Save(ctx context.Context, st luks.State) error {
 	})
 }
 
+// Reasons that start the message of a node refusal of a tenant-key volume,
+// so that tools reading the pod's events can tell them apart. They are part
+// of the driver's interface: never rename one.
+const (
+	// ReasonKeyMalformed: the Secret lacks kek or kek-id, or holds a key
+	// that is not base64 of 32 bytes, as the earlier wrapped shapes do.
+	ReasonKeyMalformed = "KeyMalformed"
+	// ReasonKeyMismatch: the volume is recorded under another KEK ID, or the
+	// KEK opens no keyslot of its header.
+	ReasonKeyMismatch = "KeyMismatch"
+)
+
 func luksStatusError(method, volID string, err error) error {
 	code := codes.Internal
+	reason := ""
 
 	switch {
-	case errors.Is(err, luks.ErrPrecondition), errors.Is(err, luks.ErrNoKey),
-		errors.Is(err, luks.ErrInvalidSecret),
-		errors.Is(err, luks.ErrNotStaged):
+	case errors.Is(err, luks.ErrInvalidSecret):
+		code, reason = codes.FailedPrecondition, ReasonKeyMalformed
+	case errors.Is(err, luks.ErrNoKey):
+		code, reason = codes.FailedPrecondition, ReasonKeyMismatch
+	case errors.Is(err, luks.ErrPrecondition), errors.Is(err, luks.ErrNotStaged):
 		code = codes.FailedPrecondition
 	case errors.Is(err, luks.ErrInProgress), errors.Is(err, luks.ErrNotExclusive):
 		code = codes.Unavailable
+	}
+
+	if reason != "" {
+		return status.Errorf(code, "%s: %s failed for %s: %v", reason, method, volID, err)
 	}
 
 	return status.Errorf(code, "%s failed for %s: %v", method, volID, err)
