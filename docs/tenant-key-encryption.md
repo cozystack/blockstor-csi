@@ -50,16 +50,33 @@ A class with `layerList: storage` works the same way: LUKS opens above the zvol 
 
 ## Key Secret
 
-The key is a random 32-byte key-encryption key (KEK), the key file of every volume's only keyslot. The Secret holds exactly two data keys:
+The key is a random 32-byte key-encryption key (KEK), the key file of every volume's only keyslot. It reaches the node in one of two ways, and the Secret names which by the keys it holds: `kek` for a local key, `wrapped-kek` for a key held by the tenant's KMS. A Secret with both or neither is refused with `KeyMalformed`. Values are text, because kubelet hands the Secret to the plugin as protobuf strings and refuses bytes that are not UTF-8. Who writes the Secret (an operator, External Secrets Operator, a platform controller) is not the driver's concern.
+
+A local key:
 
 | Data key | Meaning |
 |---|---|
 | `kek-id` | stable ID of the KEK |
 | `kek` | standard base64 of the 32-byte KEK |
 
-Who writes the Secret (an operator, External Secrets Operator, a platform controller that generates 32 random bytes) is not the driver's concern. Values are text, because kubelet hands the Secret to the plugin as protobuf strings and refuses bytes that are not UTF-8.
+A KMS key:
 
-The node plugin decodes `kek`, opens or formats the volume with it and wipes it. A Secret without `kek`, including one that carries a wrapped key in its place, is refused at stage with `FailedPrecondition` and nothing is formatted. The KEK never changes while the key exists: there is no rotation, and a new key means a pod-based copy into a new volume under it. Deleting the Secret deletes the only copy of the KEK, after which nothing opens the volumes again; a backup of the Secret (an etcd backup, for instance) keeps the key alive until it expires.
+| Data key | Meaning |
+|---|---|
+| `kek-id` | stable ID of the KEK |
+| `wrapped-kek` | the ciphertext of the KEK exactly as the KMS returned it, such as `vault:v1:...` |
+| `kms-address` | base URL of a transit-compatible KMS (OpenBao, Vault); `https` only |
+| `kms-key` | name of the transit key |
+| `kms-token` | a token allowed `decrypt` on that key, and nothing else |
+| `kms-mount` | optional: where the transit engine is mounted, `transit` by default |
+| `kms-namespace` | optional: sent as `X-Vault-Namespace` |
+| `kms-ca` | optional: PEM of the CAs to trust for the KMS; the system roots otherwise |
+
+For a local key the node plugin decodes `kek`. For a KMS key it calls `POST {kms-address}/v1/{kms-mount}/decrypt/{kms-key}` with `X-Vault-Token` and `{"ciphertext": wrapped-kek}` on every stage, with a 10 second timeout and without following redirects, and takes the KEK from `data.plaintext`. Either way it opens or formats the volume with the KEK and wipes it; the KEK is never logged, and every request log masks the Secret's values. A KMS that refuses the token (HTTP 403, or "permission denied") fails the stage with `KmsAccessDenied`, anything else that keeps the KEK from arriving with `KmsDecryptFailed`; nothing is formatted in either case. Revoking the token is how a tenant locks its volumes: the ones open stay open until they close, and none opens again until the Secret carries a token the KMS accepts.
+
+A volume formatted with a KMS key records `{kek-id, wrapped-kek}` in its LUKS2 header as a token of type `cozystack-kek`. The token names no keyslot and opens nothing by itself; it makes the header say which key opens it and how to get that key back from the KMS, for instance after a restore elsewhere. When the KMS re-wraps the KEK (a transit key rotation followed by `rewrap`) and the Secret carries the new ciphertext, the next stage replaces the token, and only after the KEK has opened the header. A header whose token names another KEK ID is refused with `KeyMismatch`.
+
+The KEK itself never changes while the key exists: there is no rotation of the KEK, and a new key means a pod-based copy into a new volume under it. Deleting a local key's Secret deletes the only copy of the KEK, after which nothing opens the volumes again; a backup of the Secret (an etcd backup, for instance) keeps the key alive until it expires. A KMS key lives as long as the KMS keeps the transit key.
 
 ## What the node plugin does
 
@@ -74,12 +91,14 @@ The plugin advertises `STAGE_UNSTAGE_VOLUME`. Staging is a no-op for every volum
 - A missing or malformed Secret fails the stage with `FailedPrecondition` before anything is touched; kubelet itself keeps the pod in `ContainerCreating` while the Secret does not exist.
 - All binaries run with `DM_DISABLE_UDEV=1`: inside a container that shares the host's `/run/udev` (Talos), cryptsetup otherwise waits forever for a udev cookie. cryptsetup keeps its locks in `/run/cryptsetup`, which must be writable (a hostPath, so the locks are shared with every other cryptsetup on the node).
 
-Key refusals start their message with a stable reason word, `<Reason>: <message>`, which kubelet carries into the pod's `FailedMount` event; the gRPC code is `FailedPrecondition` for both. Other refusals of the stage carry no reason word.
+Key refusals start their message with a stable reason word, `<Reason>: <message>`, which kubelet carries into the pod's `FailedMount` event. Other refusals of the stage carry no reason word.
 
-| Reason | When |
-|---|---|
-| `KeyMalformed` | the Secret lacks `kek` or `kek-id`, or `kek` is not base64 of 32 bytes; this includes the earlier wrapped shapes |
-| `KeyMismatch` | the volume is recorded under another KEK ID, or the KEK opens no keyslot of the header |
+| Reason | Code | When |
+|---|---|---|
+| `KeyMalformed` | `FailedPrecondition` | the Secret has both `kek` and `wrapped-kek` or neither, lacks `kek-id`, a `kek` that is base64 of 32 bytes, or for a KMS key the token, an `https` address or the key name |
+| `KeyMismatch` | `FailedPrecondition` | the volume or its header token is recorded under another KEK ID, or the KEK opens no keyslot of the header |
+| `KmsAccessDenied` | `PermissionDenied` | the KMS refused the token: revoked, expired, or without `decrypt` on the key |
+| `KmsDecryptFailed` | `Unavailable` | the KMS was not reached in time, answered with another error, or returned no 32-byte key |
 
 ## State on the resource definition
 
@@ -143,6 +162,7 @@ Backups:
 | header | LUKS2, `--luks2-metadata-size 16k --luks2-keyslots-size 16352k`, payload at 32 MiB (`--offset 65536`) |
 | cipher | `aes-xts-plain64`, 512-bit volume key, random per volume |
 | discards | passed through (`--allow-discards` on every open) |
+| token | for a KMS key, one `cozystack-kek` token with `kek-id` and `wrapped-kek`, bound to no keyslot |
 | sector size | cryptsetup's choice |
 
 ## Admission
@@ -154,8 +174,9 @@ Backups:
 - Image: `ghcr.io/cozystack/blockstor-csi`, with cryptsetup, blkid and drbdsetup. Patched provisioner: `ghcr.io/cozystack/blockstor-csi-provisioner`.
 - Controller RBAC in addition to linstor-csi's is in [`deploy/tenant-key/rbac.yaml`](../deploy/tenant-key/rbac.yaml): `get` on PVCs, StorageClasses, `volumeclonesources.cdi.kubevirt.io`, `datauploads.velero.io` and `datadownloads.velero.io`. No Secret access.
 - The node plugin needs `/run/cryptsetup` writable (hostPath), and for the events a ServiceAccount token with the node rules in the same file: `get` on PersistentVolumes, `create` and `patch` on events. With a token the plugin also starts the controller's watchers (RWX block validation, VolumeSnapshotClass handling) unless the node runs with `--disable-rwx-block-validation --enable-volume-snapshot-classes=false`; a node never uses them, so pass both flags and the rules above are complete. Without the flags it also needs `list` and `watch` on PersistentVolumes and VolumeSnapshotClasses. Either way it never waits for those caches to start: RWX block validation refuses an attachment until its cache has synced, so the attacher retries.
+- With KMS keys, the node plugin needs HTTPS egress to every tenant KMS it is pointed at; a plugin on the host network connects from the node's address, so that is what a KMS allowlist sees. The Secret names the address, so whoever may write a tenant's key Secret chooses where the node sends that tenant's token.
 - Rolling back to linstor-csi once a tenant-key volume exists is not supported: linstor-csi would publish the LUKS device itself.
 
 ## Testing
 
-`go test ./pkg/...` runs the key format, the node-side state machine against a fake cryptsetup and blkid (`pkg/luks/lukstest`), and the controller's checks and owner resolution against fake LINSTOR and Kubernetes clients; the provisioner patch has its own tests. `hack/e2e-tenant-key.sh` runs on a real cluster and writes key Secrets with `hack/tenant-key-secret`: ciphertext on DRBD, one keyslot with the payload at 32 MiB and discards on, an open event, restart, a volume provisioned before its key, block clones refused into a plain class and across keys, a read-only ciphertext copy that carries the header, CDI copies of a plain volume and into another tenant, lock on key deletion, and with the matching variables set, a snapshot restored at the source's size and a class without DRBD.
+`go test ./pkg/...` runs the key format, the KMS client against a fake transit endpoint over TLS (success, denied, server errors, timeout, malformed responses and Secrets), the node-side state machine against a fake cryptsetup and blkid (`pkg/luks/lukstest`), and the controller's checks and owner resolution against fake LINSTOR and Kubernetes clients; the provisioner patch has its own tests. `hack/e2e-tenant-key.sh` runs on a real cluster and writes key Secrets with `hack/tenant-key-secret`: ciphertext on DRBD, one keyslot with the payload at 32 MiB and discards on, an open event, restart, a volume provisioned before its key, block clones refused into a plain class and across keys, a read-only ciphertext copy that carries the header, CDI copies of a plain volume and into another tenant, a KMS key from an OpenBao dev server whose wrapped KEK lands in the header token and whose revoked token fails the next stage with `KmsAccessDenied`, lock on key deletion, and with the matching variables set, a snapshot restored at the source's size and a class without DRBD.
