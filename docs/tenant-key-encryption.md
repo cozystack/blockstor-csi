@@ -74,6 +74,13 @@ The plugin advertises `STAGE_UNSTAGE_VOLUME`. Staging is a no-op for every volum
 - A missing or malformed Secret fails the stage with `FailedPrecondition` before anything is touched; kubelet itself keeps the pod in `ContainerCreating` while the Secret does not exist.
 - All binaries run with `DM_DISABLE_UDEV=1`: inside a container that shares the host's `/run/udev` (Talos), cryptsetup otherwise waits forever for a udev cookie. cryptsetup keeps its locks in `/run/cryptsetup`, which must be writable (a hostPath, so the locks are shared with every other cryptsetup on the node).
 
+Key refusals start their message with a stable reason word, `<Reason>: <message>`, which kubelet carries into the pod's `FailedMount` event; the gRPC code is `FailedPrecondition` for both. Other refusals of the stage carry no reason word.
+
+| Reason | When |
+|---|---|
+| `KeyMalformed` | the Secret lacks `kek` or `kek-id`, or `kek` is not base64 of 32 bytes; this includes the earlier wrapped shapes |
+| `KeyMismatch` | the volume is recorded under another KEK ID, or the KEK opens no keyslot of the header |
+
 ## State on the resource definition
 
 | Property | Meaning |
