@@ -27,6 +27,9 @@ const KEKSize = 32
 
 var kekIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
+// ValidKEKID reports whether id is a well-formed KEK ID.
+func ValidKEKID(id string) bool { return kekIDPattern.MatchString(id) }
+
 // ErrInvalidSecret is returned when the delivered Secret does not have the
 // canonical shape. Its message never contains Secret data.
 var ErrInvalidSecret = errors.New("invalid tenant key secret")
