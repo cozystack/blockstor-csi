@@ -2,6 +2,7 @@ package volume
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -150,6 +151,10 @@ const (
 	EncryptionRawCiphertext = "raw-ciphertext"
 )
 
+// ErrInvalidEncryptionMode is returned for a value of EncryptionModeParameter
+// the driver does not know.
+var ErrInvalidEncryptionMode = errors.New("invalid encryption mode")
+
 // DefaultRemoteAccessPolicy is the access policy used by default when none is specified.
 var DefaultRemoteAccessPolicy = RemoteAccessPolicyAnywhere
 
@@ -211,7 +216,7 @@ func NewParameters(params map[string]string, topologyPrefix string) (Parameters,
 			case EncryptionTenantKey, EncryptionRawCiphertext:
 				p.EncryptionMode = v
 			default:
-				return p, fmt.Errorf("invalid %s %q: want %q or %q", EncryptionModeParameter, v, EncryptionTenantKey, EncryptionRawCiphertext)
+				return p, fmt.Errorf("%w: %s %q, want %q or %q", ErrInvalidEncryptionMode, EncryptionModeParameter, v, EncryptionTenantKey, EncryptionRawCiphertext)
 			}
 
 			continue

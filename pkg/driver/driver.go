@@ -518,7 +518,7 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 
 	params, err := volume.NewParameters(req.GetParameters(), d.topologyPrefix)
 	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "failed to parse parameters: %v", err)
+		return nil, parametersError(req, err)
 	}
 
 	if nfsExport {

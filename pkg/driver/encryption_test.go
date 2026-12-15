@@ -238,6 +238,23 @@ func TestPlanPlainVolume(t *testing.T) {
 	}
 }
 
+func TestUnknownEncryptionModeIsAnInvalidClass(t *testing.T) {
+	req := createReq("tenant-a", "data", nil)
+
+	_, err := volume.NewParameters(map[string]string{volume.EncryptionModeParameter: "tenant-kye"}, "Aux")
+	wantReason(t, parametersError(req, err), codes.InvalidArgument, ReasonInvalidTenantKeyClass)
+
+	// Other parameter errors keep their unprefixed message.
+	_, err = volume.NewParameters(map[string]string{"blockstor.cozystack.io/other": "x"}, "Aux")
+	if err == nil {
+		t.Fatal("an unknown blockstor.cozystack.io key must not parse")
+	}
+
+	if msg := status.Convert(parametersError(req, err)).Message(); !strings.HasPrefix(msg, "failed to parse parameters: ") {
+		t.Fatalf("message = %q", msg)
+	}
+}
+
 func TestPlanWithoutEncryptionSupport(t *testing.T) {
 	d := &Driver{}
 

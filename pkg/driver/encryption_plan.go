@@ -71,8 +71,8 @@ const (
 	// ReasonEncryptionNotEnabled: the class asks for a mode this driver does
 	// not run.
 	ReasonEncryptionNotEnabled = "EncryptionNotEnabled"
-	// ReasonInvalidTenantKeyClass: no node-stage Secret, a fixed Secret
-	// namespace, or luks in the layer list.
+	// ReasonInvalidTenantKeyClass: an unknown encryption mode, no node-stage
+	// Secret, a fixed Secret namespace, or luks in the layer list.
 	ReasonInvalidTenantKeyClass = "InvalidTenantKeyClass"
 	// ReasonUnsupportedAccessMode: a ReadWriteMany filesystem volume, or a
 	// raw-ciphertext filesystem volume.
@@ -85,6 +85,16 @@ const (
 // refuse builds a CreateVolume refusal whose message starts with reason.
 func refuse(code codes.Code, reason string, req *csi.CreateVolumeRequest, format string, args ...any) error {
 	return status.Errorf(code, "%s: CreateVolume failed for %s: %s", reason, req.GetName(), fmt.Sprintf(format, args...))
+}
+
+// parametersError is the CreateVolume refusal of a class whose parameters do
+// not parse. An unknown encryption mode is a tenant-key class gone wrong.
+func parametersError(req *csi.CreateVolumeRequest, err error) error {
+	if errors.Is(err, volume.ErrInvalidEncryptionMode) {
+		return refuse(codes.InvalidArgument, ReasonInvalidTenantKeyClass, req, "failed to parse parameters: %v", err)
+	}
+
+	return status.Errorf(codes.InvalidArgument, "failed to parse parameters: %v", err)
 }
 
 // invalidClassError is a class check that failed on the class itself rather
