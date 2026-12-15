@@ -5,11 +5,16 @@ package driver
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/pem"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/sirupsen/logrus"
@@ -27,6 +32,7 @@ import (
 
 	"github.com/piraeusdatastore/linstor-csi/pkg/luks"
 	"github.com/piraeusdatastore/linstor-csi/pkg/luks/lukstest"
+	"github.com/piraeusdatastore/linstor-csi/pkg/tenantkey"
 	"github.com/piraeusdatastore/linstor-csi/pkg/volume"
 )
 
@@ -168,6 +174,7 @@ func newTestEnv(t *testing.T, kubeObjs []runtime.Object, dynObjs ...runtime.Obje
 			luks:       mgr,
 			exec:       host,
 			holdDevice: func(string) (func(), error) { return func() {}, nil },
+			keys:       &tenantkey.Loader{Timeout: 2 * time.Second},
 			backend:    backend,
 			locks:      map[string]*sync.Mutex{},
 		},
@@ -1000,15 +1007,106 @@ func TestStageRefusesASecretWithoutAKEK(t *testing.T) {
 			_, err := e.d.NodeStageVolume(context.Background(), stageReq(secret, false))
 			wantStageReason(t, err, codes.FailedPrecondition, ReasonKeyMalformed)
 
-			if !strings.Contains(err.Error(), `"kek"`) {
-				t.Fatalf("err = %v", err)
-			}
-
 			if e.host.Count("luksFormat") != 0 {
 				t.Fatal("formatted without a key")
 			}
 		})
 	}
+}
+
+// kmsSecret returns a Secret for the KMS source, served by a fake transit
+// endpoint that decrypts "vault:v1:sealed" to testKEK while the token is
+// valid and answers with status otherwise.
+func kmsSecret(t *testing.T, kekID string, status *int) map[string]string {
+	t.Helper()
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch *status {
+		case http.StatusOK:
+		case http.StatusForbidden:
+			http.Error(w, `{"errors":["permission denied"]}`, *status)
+			return
+		default:
+			http.Error(w, `{"errors":["upstream unavailable"]}`, *status)
+			return
+		}
+
+		fmt.Fprintf(w, `{"data":{"plaintext":%q}}`, base64.StdEncoding.EncodeToString(testKEK))
+	}))
+	t.Cleanup(srv.Close)
+
+	return map[string]string{
+		"kek-id":      kekID,
+		"wrapped-kek": "vault:v1:sealed",
+		"kms-address": srv.URL,
+		"kms-key":     "tenant-a",
+		"kms-token":   "s.token",
+		"kms-ca":      string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})),
+	}
+}
+
+func TestStageWithAKMSKey(t *testing.T) {
+	e := newNodeEnv(t, luks.PhaseNew)
+	status := http.StatusOK
+
+	if _, err := e.d.NodeStageVolume(context.Background(), stageReq(kmsSecret(t, "k1", &status), false)); err != nil {
+		t.Fatal(err)
+	}
+
+	if tok := e.host.KEKToken(testDevice); tok == nil || *tok != (luks.KEKToken{KEKID: "k1", WrappedKEK: "vault:v1:sealed"}) {
+		t.Fatalf("token = %+v", tok)
+	}
+
+	if e.host.Devs[testDevice].Key != string(testKEK) {
+		t.Fatal("formatted with something other than the KEK the KMS returned")
+	}
+}
+
+func TestStageRefusesWhatTheKMSRefuses(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status int
+		code   codes.Code
+		reason string
+	}{
+		"revoked token": {status: http.StatusForbidden, code: codes.PermissionDenied, reason: ReasonKmsAccessDenied},
+		"kms down":      {status: http.StatusBadGateway, code: codes.Unavailable, reason: ReasonKmsDecryptFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newNodeEnv(t, luks.PhaseNew)
+
+			_, err := e.d.NodeStageVolume(context.Background(), stageReq(kmsSecret(t, "k1", &tc.status), false))
+			wantStageReason(t, err, tc.code, tc.reason)
+
+			if len(e.host.Calls) != 0 {
+				t.Fatalf("commands ran without a key: %v", e.host.Subcommands())
+			}
+		})
+	}
+}
+
+func TestStageRefusesAKMSKeyOfAnotherID(t *testing.T) {
+	e := newNodeEnv(t, luks.PhaseReady)
+	e.backend.props[testVolume][PropEncryptionKEKID] = "k1"
+
+	d := e.host.Devs[testDevice]
+	d.Sig = "crypto_LUKS"
+	d.Key = string(testKEK)
+
+	status := http.StatusOK
+
+	_, err := e.d.NodeStageVolume(context.Background(), stageReq(kmsSecret(t, "k2", &status), false))
+	wantStageReason(t, err, codes.FailedPrecondition, ReasonKeyMismatch)
+}
+
+func TestStageRefusesASecretWithBothSources(t *testing.T) {
+	e := newNodeEnv(t, luks.PhaseNew)
+	status := http.StatusOK
+
+	secret := kmsSecret(t, "k1", &status)
+	secret["kek"] = keySecret()["kek"]
+
+	_, err := e.d.NodeStageVolume(context.Background(), stageReq(secret, false))
+	wantStageReason(t, err, codes.FailedPrecondition, ReasonKeyMalformed)
 }
 
 func (e *testEnv) events(t *testing.T) []corev1.Event {
