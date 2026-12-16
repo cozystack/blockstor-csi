@@ -523,3 +523,29 @@ func TestParameters_ToResourceGroupModify(t *testing.T) {
 		})
 	}
 }
+
+func TestNewParametersEncryptionMode(t *testing.T) {
+	for _, tc := range []struct {
+		params  map[string]string
+		mode    string
+		enabled bool
+		wantErr bool
+	}{
+		{params: map[string]string{"blockstor.cozystack.io/encryption": "tenant-key"}, mode: volume.EncryptionTenantKey},
+		{params: map[string]string{"blockstor.cozystack.io/encryption": "raw-ciphertext"}, mode: volume.EncryptionRawCiphertext},
+		{params: map[string]string{"blockstor.cozystack.io/encryption": "true"}, wantErr: true},
+		{params: map[string]string{"blockstor.cozystack.io/other": "x"}, wantErr: true},
+		// The upstream parameter keeps its upstream meaning.
+		{params: map[string]string{"linstor.csi.linbit.com/encryption": "true"}, enabled: true},
+		{params: map[string]string{"linstor.csi.linbit.com/encryption": "tenant-key"}, wantErr: true},
+	} {
+		p, err := volume.NewParameters(tc.params, "")
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("%v: err = %v", tc.params, err)
+		}
+
+		if err == nil && (p.EncryptionMode != tc.mode || p.Encryption != tc.enabled) {
+			t.Fatalf("%v: mode = %q enabled = %v", tc.params, p.EncryptionMode, p.Encryption)
+		}
+	}
+}
