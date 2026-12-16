@@ -79,11 +79,6 @@ type Request struct {
 	// on open when the KMS re-wrapped the KEK since.
 	Token *KEKToken
 	Store StateStore
-	// PayloadBytes is the size the mapping exposes; 0 exposes everything
-	// behind the header. The storage rounds a device up in its own way, so
-	// without it a volume would show a little more than was asked for, and
-	// a copy of it would not fit into a plain volume of the same request.
-	PayloadBytes int64
 	// Exclusive is true when no other node holds the device open. A format
 	// runs only then.
 	Exclusive bool
@@ -275,7 +270,7 @@ func (m *Manager) format(ctx context.Context, req Request, st State) (Result, er
 		return Result{}, fmt.Errorf("failed to record the new header: %w", err)
 	}
 
-	if err := m.C.Open(ctx, req.Device, req.Name, key, req.PayloadBytes); err != nil {
+	if err := m.C.Open(ctx, req.Device, req.Name, key); err != nil {
 		return Result{}, fmt.Errorf("failed to open %s: %w", req.Device, err)
 	}
 
@@ -308,7 +303,7 @@ func (m *Manager) openExisting(ctx context.Context, req Request, st State) (Resu
 	key := req.KEK.Key()
 	defer clear(key)
 
-	if err := m.C.Open(ctx, req.Device, req.Name, key, req.PayloadBytes); err != nil {
+	if err := m.C.Open(ctx, req.Device, req.Name, key); err != nil {
 		return Result{}, fmt.Errorf("failed to open %s: %w", req.Device, err)
 	}
 
@@ -372,11 +367,10 @@ func (m *Manager) Close(ctx context.Context, name string) (bool, error) {
 	return true, m.C.Close(ctx, name)
 }
 
-// Resize grows the mapping to payloadBytes (0: everything behind the header)
-// after its backing device grew. minDeviceBytes is the backing size the
-// caller expects; a smaller device means the storage has not caught up yet,
-// and ErrInProgress asks for a retry.
-func (m *Manager) Resize(ctx context.Context, name, device string, minDeviceBytes, payloadBytes int64) error {
+// Resize grows the mapping after its backing device grew. minDeviceBytes is
+// the backing size the caller expects; a smaller device means the storage has
+// not caught up yet, and ErrInProgress asks for a retry.
+func (m *Manager) Resize(ctx context.Context, name, device string, minDeviceBytes int64) error {
 	st, err := m.C.Status(ctx, name)
 	if err != nil {
 		return err
@@ -399,5 +393,5 @@ func (m *Manager) Resize(ctx context.Context, name, device string, minDeviceByte
 		return fmt.Errorf("%w: %s is %d bytes, expected at least %d", ErrInProgress, device, size, minDeviceBytes)
 	}
 
-	return m.C.Resize(ctx, name, payloadBytes)
+	return m.C.Resize(ctx, name)
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1232,7 +1233,6 @@ func TestSnapshotSizeIsTheUserVisibleSize(t *testing.T) {
 	}{
 		"tenant-key":            {props: map[string]string{PropEncryptionMode: "tenant-key", PropEncryptionReserveBytes: strconv.Itoa(luks.ReserveBytes)}, size: user + luks.ReserveBytes, want: user},
 		"tenant-key, no record": {props: map[string]string{PropEncryptionMode: "tenant-key"}, size: user + luks.ReserveBytes, want: user},
-		"recorded size":         {props: map[string]string{PropEncryptionMode: "tenant-key", PropEncryptionSizeBytes: strconv.Itoa(user)}, size: user + luks.ReserveBytes + 4096, want: user},
 		"plain":                 {props: map[string]string{}, size: user, want: user},
 		"not reported":          {size: user, want: user},
 	} {
@@ -1273,37 +1273,42 @@ func TestKeyBoundaryNamesTheSourceKey(t *testing.T) {
 	}
 }
 
-// A tenant-key volume exposes exactly the request, the size a plain volume
-// of the same request reports, however the storage rounded its device up. A
-// copy of it then fits into a plain volume of the same size, and the other
-// way round.
-func TestVisibleSizeMatchesPlain(t *testing.T) {
+// A plain golden image copied by CDI into a tenant-key volume of the same
+// request must fit. A plain volume of request R exposes R plus whatever the
+// storage rounds it up by (8 KiB on DRBD over a zvol as measured, less than
+// 1 MiB in general); a tenant-key volume is provisioned R plus the reserve and
+// exposes all of it behind the 32 MiB header, at least R + 1 MiB.
+func TestSameSizeGoldenCopyFits(t *testing.T) {
 	const request = 1 << 30
 
-	plain := withEncryption(&csi.CreateVolumeResponse{Volume: &csi.Volume{CapacityBytes: request}}, nil)
+	e := newTestEnv(t, []runtime.Object{tenantKeySC(nil), pvc("tenant-a", "data", tenantKeyClass)})
 
-	e := newNodeEnv(t, luks.PhaseNew)
-	e.backend.props[testVolume][PropEncryptionSizeBytes] = strconv.Itoa(request)
-	e.host.Devs[testDevice].Size = request + luks.ReserveBytes + 4096
-
-	if _, err := e.d.NodeStageVolume(context.Background(), stageReq(keySecret(), false)); err != nil {
+	plan, err := e.d.planEncryption(context.Background(), createReq("tenant-a", "data", nil), params(t, "encryption", "tenant-key"), "", false)
+	if err != nil {
 		t.Fatal(err)
 	}
 
-	want := fmt.Sprintf("--size %d ", plain.Volume.CapacityBytes/512)
-	if open := strings.Join(e.host.Args("open")[0], " "); !strings.Contains(open, want) {
-		t.Fatalf("open %q does not expose the plain volume's %d bytes", open, plain.Volume.CapacityBytes)
+	backing := request + plan.reserveBytes
+
+	if resp := withEncryption(&csi.CreateVolumeResponse{Volume: &csi.Volume{CapacityBytes: backing}}, plan); resp.Volume.CapacityBytes != request {
+		t.Fatalf("capacity = %d, want the request", resp.Volume.CapacityBytes)
 	}
 
-	// Growing follows the recorded size, not the device.
-	e.backend.props[testVolume][PropEncryptionSizeBytes] = strconv.Itoa(2 * request)
-	e.host.Devs[testDevice].Size = 2*request + luks.ReserveBytes + 8192
+	for _, rounding := range []int64{0, 8 << 10, 1<<20 - 512} {
+		if exposed, plain := backing-luks.HeaderBytes, request+rounding; exposed < plain {
+			t.Fatalf("a tenant-key volume exposes %d, a plain one rounded up by %d exposes %d: the copy does not fit", exposed, rounding, plain)
+		}
+	}
 
-	if _, err := e.d.expandTenantKey(context.Background(), volume.ID{ResourceName: testVolume}, 2*request-4096); err != nil {
+	// The node maps everything behind the header, not a fixed size.
+	n := newNodeEnv(t, luks.PhaseNew)
+	n.host.Devs[testDevice].Size = backing
+
+	if _, err := n.d.NodeStageVolume(context.Background(), stageReq(keySecret(), false)); err != nil {
 		t.Fatal(err)
 	}
 
-	if resize := strings.Join(e.host.Args("resize")[0], " "); !strings.Contains(resize, fmt.Sprintf("--size %d ", 2*request/512)) {
-		t.Fatalf("resize %q", resize)
+	if open := n.host.Args("open")[0]; slices.Contains(open, "--size") {
+		t.Fatalf("open %v limits the mapping", open)
 	}
 }

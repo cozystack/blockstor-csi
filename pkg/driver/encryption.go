@@ -43,9 +43,6 @@ const (
 	// PropEncryptionReserveBytes is the space provisioned above the reported
 	// capacity, for the LUKS header (or for a decrypted copy's larger source).
 	PropEncryptionReserveBytes = encryptionPropPrefix + "reserve-bytes"
-	// PropEncryptionSizeBytes is the size the volume exposes: exactly what
-	// was asked for, whatever the storage rounded the device up to.
-	PropEncryptionSizeBytes = encryptionPropPrefix + "size-bytes"
 
 	// propUnset stands for "no value": a clone inherits its source's
 	// properties, so every key is always written rather than left out.
@@ -404,13 +401,12 @@ func (d *Driver) stageTenantKey(ctx context.Context, req *csi.NodeStageVolumeReq
 	store := &rdStateStore{backend: d.encryption.backend, rd: volID.ResourceName}
 
 	res, err := d.encryption.luks.Open(ctx, luks.Request{
-		Name:         name,
-		Device:       device,
-		KEK:          kek,
-		Token:        token,
-		Store:        store,
-		Exclusive:    exclusive,
-		PayloadBytes: sizeBytes(props),
+		Name:      name,
+		Device:    device,
+		KEK:       kek,
+		Token:     token,
+		Store:     store,
+		Exclusive: exclusive,
 	})
 	if err != nil {
 		return nil, luksStatusError(method, req.GetVolumeId(), err)
@@ -570,20 +566,12 @@ func (d *Driver) expandTenantKey(ctx context.Context, volID volume.ID, requiredB
 		return false, nil
 	}
 
-	// ControllerExpandVolume recorded the new size; kubelet's request may be
-	// a little smaller, before rounding.
-	payload := requiredBytes
-
-	if props, err := d.encryption.backend.ResourceDefinitionProps(ctx, volID.ResourceName); err == nil {
-		payload = max(payload, sizeBytes(props))
-	}
-
 	minBytes := int64(0)
-	if payload > 0 {
-		minBytes = payload + luks.HeaderBytes
+	if requiredBytes > 0 {
+		minBytes = requiredBytes + luks.HeaderBytes
 	}
 
-	err = d.encryption.luks.Resize(ctx, luks.MapperName(volID.String()), a.Path, minBytes, payload)
+	err = d.encryption.luks.Resize(ctx, luks.MapperName(volID.String()), a.Path, minBytes)
 	if errors.Is(err, luks.ErrNotStaged) {
 		return false, nil
 	}
