@@ -132,6 +132,7 @@ func TestKMSMount(t *testing.T) {
 
 	f.reply = func(w http.ResponseWriter, r *http.Request) {
 		path = r.URL.Path
+
 		fmt.Fprintf(w, `{"data":{"plaintext":%q}}`, base64.StdEncoding.EncodeToString(testKEK))
 	}
 
@@ -219,6 +220,7 @@ func TestKMSFailures(t *testing.T) {
 
 func TestKMSTimeout(t *testing.T) {
 	f, _, data := newTransit(t)
+
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
 

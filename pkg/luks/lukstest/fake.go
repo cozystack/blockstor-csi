@@ -267,7 +267,7 @@ func (f *Host) tokenImport(args []string, body []byte) (luks.CommandResult, erro
 		d.Tokens = map[int]string{}
 	}
 
-	id := -1
+	var id int
 
 	if i := slices.Index(args, "--token-id"); i >= 0 {
 		n, err := strconv.Atoi(args[i+1])

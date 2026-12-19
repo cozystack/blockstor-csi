@@ -31,6 +31,7 @@ func TestKMSRoundTrip(t *testing.T) {
 		switch {
 		case r.URL.Path == "/v1/transit/encrypt/tenant-a" && r.Header.Get("X-Vault-Token") == "encrypt":
 			plaintext = body["plaintext"]
+
 			fmt.Fprint(w, `{"data":{"ciphertext":"vault:v1:sealed"}}`)
 		case r.URL.Path == "/v1/transit/decrypt/tenant-a" && r.Header.Get("X-Vault-Token") == "decrypt" && body["ciphertext"] == "vault:v1:sealed":
 			fmt.Fprintf(w, `{"data":{"plaintext":%q}}`, plaintext)
