@@ -65,6 +65,7 @@ func main() {
 		disableRWXBlockValidation = flag.Bool("disable-rwx-block-validation", false, "Disable KubeVirt VM ownership validation for RWX block volumes. Volumes on shared storage without DRBD are never validated; coordinating concurrent access is left to the users.")
 		enableConsistencyGroups   = flag.Bool("enable-consistency-groups", false, "Place PVCs sharing a linstor.csi.linbit.com/consistency-group label as separate volumes of one LINSTOR resource (requires running in Kubernetes).")
 		enableSnapshotClasses     = flag.Bool("enable-volume-snapshot-classes", true, "Enable VolumeSnapshotClass handling: reconcile VolumeSnapshotClasses and read snapshot-class parameters (requires running in Kubernetes).")
+		checkKeyState             = flag.Bool("check-encryption-state", false, "Refuse to stage a tenant-key volume whose owner namespace is labeled "+driver.LabelEncryptionState+"=Locked or Destroyed (needs get on namespaces).")
 		encryptionPlatformNS      = flag.String("encryption-platform-namespaces", "cozy-public,cozy-velero", "Comma-separated namespaces where CDI clones and Velero data movers create claims for tenant-key volumes that end up in a tenant namespace; the owning namespace is resolved from CDI and Velero objects.")
 	)
 
@@ -224,6 +225,7 @@ func main() {
 	encOpts := driver.EncryptionOptions{
 		PlatformNamespaces: strings.Split(*encryptionPlatformNS, ","),
 		Exec:               luks.OSExecutor{Env: luks.DefaultEnv},
+		CheckKeyState:      *checkKeyState,
 	}
 
 	encOpts.Manager = luks.NewManager(&luks.Cryptsetup{Exec: encOpts.Exec})
@@ -236,6 +238,10 @@ func main() {
 			encOpts.Kube = kubeTyped
 			encOpts.Dynamic = dyn
 		}
+	}
+
+	if encOpts.CheckKeyState && encOpts.Kube == nil {
+		log.Warn("--check-encryption-state is set but there is no Kubernetes client: every tenant-key stage will be refused")
 	}
 
 	opts = append(opts, driver.ConfigureEncryption(encOpts))
