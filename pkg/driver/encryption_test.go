@@ -1312,3 +1312,17 @@ func TestSameSizeGoldenCopyFits(t *testing.T) {
 		t.Fatalf("open %v limits the mapping", open)
 	}
 }
+
+// A data mover backing up through a tenant-key class would read the
+// plaintext; the claim is refused, so the backup fails instead.
+func TestPlanRefusesADataMoverBackupInATenantKeyClass(t *testing.T) {
+	du := veleroObject("DataUpload", "backup-1", "du-uid", map[string]any{"sourceNamespace": "tenant-a"})
+	backup := veleroPVC("backup-1", tenantKeyClass, "DataUpload", "backup-1", "du-uid")
+
+	e := newTestEnv(t, []runtime.Object{tenantKeySC(nil), backup}, du)
+	e.backend.props["pvc-src"] = tenantKeyProps("tenant-a", "ready", "u-1")
+	e.backend.snaps["snap-1"] = &volume.Snapshot{SnapshotId: volume.SnapshotId{SourceName: "pvc-src"}}
+
+	_, err := e.d.planEncryption(context.Background(), createReq("cozy-velero", "backup-1", snapshotSource("snap-1")), params(t, "encryption", "tenant-key"), "", false)
+	wantReason(t, err, codes.FailedPrecondition, ReasonDataMoverRefused)
+}
