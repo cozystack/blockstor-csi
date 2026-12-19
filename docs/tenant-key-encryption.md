@@ -43,6 +43,7 @@ The message of each such refusal starts with a stable reason word and a colon, `
 | `InvalidTenantKeyClass` | `InvalidArgument` | an unknown `blockstor.cozystack.io/encryption` value, no node-stage Secret, a fixed Secret namespace, or `luks` in the layer list |
 | `UnsupportedAccessMode` | `InvalidArgument` | a ReadWriteMany filesystem volume, or a raw-ciphertext filesystem volume |
 | `PVCNamespaceMissing` | `FailedPrecondition` | external-provisioner runs without `--extra-create-metadata` |
+| `DataMoverRefused` | `FailedPrecondition` | a Velero data mover backup claim (owned by a DataUpload) in a tenant-key class, which would back up plaintext |
 
 A class with `layerList: storage` works the same way: LUKS opens above the zvol or LV the storage layer hands out, under the same rules. Only the check whether another node holds the volume differs, since there is no DRBD to ask.
 
@@ -99,6 +100,10 @@ Key refusals start their message with a stable reason word, `<Reason>: <message>
 | `KeyMismatch` | `FailedPrecondition` | the volume or its header token is recorded under another KEK ID, or the KEK opens no keyslot of the header |
 | `KmsAccessDenied` | `PermissionDenied` | the KMS refused the token: revoked, expired, or without `decrypt` on the key |
 | `KmsDecryptFailed` | `Unavailable` | the KMS was not reached in time, answered with another error, or returned no 32-byte key |
+| `KeyLocked` | `FailedPrecondition` | with `--check-encryption-state`, the owner namespace is labeled `namespace.cozystack.io/encryption-state: Locked` |
+| `KeyDestroyed` | `FailedPrecondition` | with `--check-encryption-state`, the owner namespace is labeled `namespace.cozystack.io/encryption-state: Destroyed` |
+
+With `--check-encryption-state` (off by default) the node plugin reads that label of the volume's owner namespace before it fetches the key, so a locked tenant's KMS is not even asked. A namespace without the label, or with `Active`, stages as before. The check fails closed: a namespace it cannot read stops the stage with `Unavailable`, a value it does not know with `FailedPrecondition`. It needs `get` on namespaces, in its own ClusterRole in [`deploy/tenant-key/rbac.yaml`](../deploy/tenant-key/rbac.yaml) to be bound only when the flag is on.
 
 ## State on the resource definition
 
@@ -147,7 +152,7 @@ Without them, a host-assisted copy's PV names the source namespace's Secret: the
 
 Backups:
 
-- A `raw-ciphertext` class holds block copies of tenant-key volumes that are staged without opening LUKS. Mapped to the tenant-key class in Velero's node-agent `backupPVC` configuration (with `readOnly: true`), the data mover backs up ciphertext, header included; it is useless without the tenant's key, and deleting the key shreds it too. Without that mapping the data mover would open the volume with the tenant's key and back up plaintext. Filesystem volumes cannot be backed up this way.
+- A `raw-ciphertext` class holds block copies of tenant-key volumes that are staged without opening LUKS. Mapped to the tenant-key class in Velero's node-agent `backupPVC` configuration (with `readOnly: true`), the data mover backs up ciphertext, header included; it is useless without the tenant's key, and deleting the key shreds it too. Without that mapping the data mover would open the volume with the tenant's key and back up plaintext, so the driver refuses its backup claim in a tenant-key class (`DataMoverRefused`) and the backup fails instead. Filesystem volumes cannot be backed up this way.
 - A raw-ciphertext volume is always published read-only, and its device is marked read-only on the node: nothing legitimate writes into it, and a write destroys the ciphertext. Anyone who can still write to the device (a privileged pod on the node, the storage itself) can destroy a backup copy in the same way; the copy protects confidentiality, not integrity.
 - A Velero restore target in a tenant-key class is recorded as `raw-restore`: it is staged without LUKS while it has no header, so the data mover writes the backed-up ciphertext; once a header is there, it is opened like any other volume. The KEK never changes, so a backup opens with the namespace's key for as long as the key exists.
 
