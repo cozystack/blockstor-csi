@@ -20,6 +20,7 @@ package utils
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -45,12 +46,17 @@ const volumeHandleIndex = "byVolumeHandle"
 // handle does not need to match the PV object name.
 type RWXBlockValidator struct {
 	pvIndexer cache.Indexer
+	hasSynced cache.InformerSynced
 	client    kubernetes.Interface
 	log       *logrus.Entry
 }
 
-// NewRWXBlockValidator builds a PersistentVolume informer indexed by CSI volume handle, starts it, and
-// blocks until its cache has synced. The informer keeps the index current for the lifetime of ctx.
+// NewRWXBlockValidator builds a PersistentVolume informer indexed by CSI volume handle and starts it. The
+// informer keeps the index current for the lifetime of ctx.
+//
+// It does not wait for the cache: a plugin whose ServiceAccount may not list PersistentVolumes (a node
+// plugin, which never validates attachments) would otherwise never come up. Until the cache has synced,
+// ValidateAttachment refuses, so the attacher retries instead of attaching unvalidated.
 func NewRWXBlockValidator(ctx context.Context, client kubernetes.Interface, resyncAfter time.Duration, log *logrus.Entry) (*RWXBlockValidator, error) {
 	factory := informers.NewSharedInformerFactory(client, resyncAfter)
 	informer := factory.Core().V1().PersistentVolumes().Informer()
@@ -61,12 +67,9 @@ func NewRWXBlockValidator(ctx context.Context, client kubernetes.Interface, resy
 
 	factory.StartWithContext(ctx)
 
-	if !cache.WaitForNamedCacheSyncWithContext(ctx, informer.HasSynced) {
-		return nil, fmt.Errorf("failed to sync persistent volume informer cache")
-	}
-
 	return &RWXBlockValidator{
 		pvIndexer: informer.GetIndexer(),
+		hasSynced: informer.HasSynced,
 		client:    client,
 		log:       log.WithField("component", "RWXBlockValidator"),
 	}, nil
@@ -111,6 +114,10 @@ func (v *RWXBlockValidator) persistentVolumeForVolumeHandle(volumeID string) (*c
 func (v *RWXBlockValidator) ValidateAttachment(ctx context.Context, volumeID string) (string, error) {
 	log := v.log.WithField("volumeID", volumeID)
 	log.Info("validateRWXBlockAttachment called")
+
+	if !v.hasSynced() {
+		return "", errors.New("the PersistentVolume cache has not synced yet (does the plugin's ServiceAccount list and watch persistentvolumes?)")
+	}
 
 	// Resolve the PV by its CSI volume handle; the handle need not match the PV object name.
 	pv, err := v.persistentVolumeForVolumeHandle(volumeID)

@@ -190,6 +190,9 @@ type Snapshot struct {
 	ReadyToUse   bool
 	// PartOfConsistencyGroup marks a shared group snapshot, removable only via DeleteVolumeGroupSnapshot.
 	PartOfConsistencyGroup bool
+	// ResourceDefinitionProps are the source's properties when the snapshot
+	// was cut, nil when the backend did not report them.
+	ResourceDefinitionProps map[string]string
 }
 
 // VolumeStats provides details about filesystem usage.

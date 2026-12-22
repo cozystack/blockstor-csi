@@ -5,6 +5,7 @@ repos:
     rev: v3.4.0
     hooks:
       - id: trailing-whitespace
+        exclude: ^external-provisioner/patches/
       - id: end-of-file-fixer
       - id: check-yaml
         args:

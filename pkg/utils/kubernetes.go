@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	snapclientset "github.com/kubernetes-csi/external-snapshotter/client/v8/clientset/versioned"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 )
@@ -25,4 +26,15 @@ func KubernetesClient() (kubernetes.Interface, snapclientset.Interface, error) {
 	}
 
 	return c, s, nil
+}
+
+// DynamicClient returns a client for objects the driver reads without typed
+// clients (CDI VolumeCloneSources, Velero DataUploads and DataDownloads).
+func DynamicClient() (dynamic.Interface, error) {
+	cfg, err := rest.InClusterConfig()
+	if err != nil {
+		return nil, fmt.Errorf("failed to read cluster config: %w", err)
+	}
+
+	return dynamic.NewForConfig(cfg)
 }
