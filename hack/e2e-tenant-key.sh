@@ -5,7 +5,10 @@
 # standing in for whatever writes them in production, so it needs Go. The
 # CDI copies run only where CDI is installed, the snapshot checks only with
 # SNAPSHOT_CLASS set, the class without DRBD only with LOCAL_STORAGE_POOL
-# set.
+# set, the KMS key source only with KMS=1: it runs an OpenBao dev server at
+# https://openbao.e2e-tenant-key-openbao.svc:8201, which the node plugin must
+# list in --kms-allowed-addresses and be able to resolve (cluster DNS, so
+# dnsPolicy ClusterFirstWithHostNet on the host network).
 #
 # Usage:
 #   KUBE_CONTEXT=my-cluster hack/e2e-tenant-key.sh          # run
@@ -24,6 +27,7 @@ IMAGE=${IMAGE:-busybox:1.37}
 TIMEOUT=${TIMEOUT:-300s}
 SNAPSHOT_CLASS=${SNAPSHOT_CLASS:-}
 LOCAL_STORAGE_POOL=${LOCAL_STORAGE_POOL:-}
+KMS=${KMS:-}
 BAO_IMAGE=${BAO_IMAGE:-openbao/openbao:latest}
 
 NS_A=e2e-tenant-key-a
@@ -361,10 +365,11 @@ EOF
   [ "$raw" -eq 0 ] || fail "plaintext found on the storage device ($raw lines)"
 fi
 
-log "KMS key source: an OpenBao transit key wraps the KEK"
-k create namespace "$NS_BAO"
-k create namespace "$NS_KMS"
-k -n "$NS_BAO" apply -f - <<EOF
+if [ -n "$KMS" ]; then
+  log "KMS key source: an OpenBao transit key wraps the KEK"
+  k create namespace "$NS_BAO"
+  k create namespace "$NS_KMS"
+  k -n "$NS_BAO" apply -f - <<EOF
 apiVersion: v1
 kind: Service
 metadata: {name: openbao}
@@ -372,18 +377,18 @@ spec:
   selector: {app: openbao}
   ports: [{port: 8201}]
 EOF
-bao_ip=$(k -n "$NS_BAO" get service openbao -o jsonpath='{.spec.clusterIP}')
-# The node plugin reaches the KMS at the service IP, this script through a
-# port-forward on localhost; one self-signed certificate serves both.
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=openbao \
-  -addext "subjectAltName=IP:$bao_ip,IP:127.0.0.1" -keyout "$workdir/bao.key" -out "$workdir/bao.crt" 2>/dev/null
-k -n "$NS_BAO" create secret tls openbao-tls --cert="$workdir/bao.crt" --key="$workdir/bao.key"
-k -n "$NS_BAO" create configmap openbao --from-literal=listener.hcl='listener "tcp" {
+  bao_host=openbao.$NS_BAO.svc
+  # The node plugin reaches the KMS by its service name, this script through a
+  # port-forward on localhost; one self-signed certificate serves both.
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=openbao \
+    -addext "subjectAltName=DNS:$bao_host,IP:127.0.0.1" -keyout "$workdir/bao.key" -out "$workdir/bao.crt" 2>/dev/null
+  k -n "$NS_BAO" create secret tls openbao-tls --cert="$workdir/bao.crt" --key="$workdir/bao.key"
+  k -n "$NS_BAO" create configmap openbao --from-literal=listener.hcl='listener "tcp" {
   address       = "0.0.0.0:8201"
   tls_cert_file = "/bao/tls/tls.crt"
   tls_key_file  = "/bao/tls/tls.key"
 }'
-k -n "$NS_BAO" apply -f - <<EOF
+  k -n "$NS_BAO" apply -f - <<EOF
 apiVersion: v1
 kind: Pod
 metadata: {name: openbao, labels: {app: openbao}}
@@ -401,52 +406,53 @@ spec:
   - {name: tls, secret: {secretName: openbao-tls}}
   - {name: config, configMap: {name: openbao}}
 EOF
-ready "$NS_BAO" openbao
-bao secrets enable transit
-bao write -f transit/keys/tenant-kms
-printf 'path "transit/decrypt/tenant-kms" { capabilities = ["update"] }\n' | bao policy write decrypt-tenant-kms -
-token=$(bao token create -policy=decrypt-tenant-kms -format=json)
-jq -r .auth.client_token <<<"$token" >"$workdir/bao-decrypt"
-accessor=$(jq -r .auth.accessor <<<"$token")
-unset token
-printf root >"$workdir/bao-root"
+  ready "$NS_BAO" openbao
+  bao secrets enable transit
+  bao write -f transit/keys/tenant-kms
+  printf 'path "transit/decrypt/tenant-kms" { capabilities = ["update"] }\n' | bao policy write decrypt-tenant-kms -
+  token=$(bao token create -policy=decrypt-tenant-kms -format=json)
+  jq -r .auth.client_token <<<"$token" >"$workdir/bao-decrypt"
+  accessor=$(jq -r .auth.accessor <<<"$token")
+  unset token
+  printf root >"$workdir/bao-root"
 
-# The Secret writer wraps the KEK through a port-forward; the Secret then
-# gets the address the node plugin uses.
-k -n "$NS_BAO" port-forward service/openbao 18201:8201 >/dev/null &
-forward=$!
-for _ in $(seq 30); do
-  if (exec 3<>/dev/tcp/127.0.0.1/18201) 2>/dev/null; then break; fi
-  sleep 1
-done
-out=$workdir/secret-kms
-(cd "$repo" && go run ./hack/tenant-key-secret -kek-id kms1 -out "$out" \
-  -kms-address https://127.0.0.1:18201 -kms-key tenant-kms -kms-ca-file "$workdir/bao.crt" \
-  -kms-token-file "$workdir/bao-root" -kms-secret-token-file "$workdir/bao-decrypt")
-kill "$forward"
-printf 'https://%s:8201' "$bao_ip" >"$out/kms-address"
-args=()
-for f in "$out"/*; do args+=("--from-file=$(basename "$f")=$f"); done
-k -n "$NS_KMS" create secret generic default.encryption-key --type=cozystack.io/encryption-key "${args[@]}"
-wrapped=$(cat "$out/wrapped-kek")
-rm -rf "$out" "$workdir/bao-decrypt" "$workdir/bao-root"
+  # The Secret writer wraps the KEK through a port-forward; the Secret then
+  # gets the address the node plugin uses.
+  k -n "$NS_BAO" port-forward service/openbao 18201:8201 >/dev/null &
+  forward=$!
+  for _ in $(seq 30); do
+    if (exec 3<>/dev/tcp/127.0.0.1/18201) 2>/dev/null; then break; fi
+    sleep 1
+  done
+  out=$workdir/secret-kms
+  (cd "$repo" && go run ./hack/tenant-key-secret -kek-id kms1 -out "$out" \
+    -kms-address https://127.0.0.1:18201 -kms-key tenant-kms -kms-ca-file "$workdir/bao.crt" \
+    -kms-token-file "$workdir/bao-root" -kms-secret-token-file "$workdir/bao-decrypt")
+  kill "$forward"
+  printf 'https://%s:8201' "$bao_host" >"$out/kms-address"
+  args=()
+  for f in "$out"/*; do args+=("--from-file=$(basename "$f")=$f"); done
+  k -n "$NS_KMS" create secret generic default.encryption-key --type=cozystack.io/encryption-key "${args[@]}"
+  wrapped=$(cat "$out/wrapped-kek")
+  rm -rf "$out" "$workdir/bao-decrypt" "$workdir/bao-root"
 
-pvc "$NS_KMS" kms "$SC" Block
-pod "$NS_KMS" kms kms Block "true"
-ready "$NS_KMS" kms
-kms_dump=$(node_exec "$NS_KMS" kms "cryptsetup luksDump --dump-json-metadata \$($backing_device)")
-[ "$(jq -r '[.tokens[] | select(.type == "cozystack-kek")][0]["wrapped-kek"]' <<<"$kms_dump")" = "$wrapped" ] ||
-  fail "the header has no cozystack-kek token with the wrapped KEK"
-[ "$(jq '.keyslots | length' <<<"$kms_dump")" -eq 1 ] || fail "expected exactly one keyslot"
+  pvc "$NS_KMS" kms "$SC" Block
+  pod "$NS_KMS" kms kms Block "true"
+  ready "$NS_KMS" kms
+  kms_dump=$(node_exec "$NS_KMS" kms "cryptsetup luksDump --dump-json-metadata \$($backing_device)")
+  [ "$(jq -r '[.tokens[] | select(.type == "cozystack-kek")][0]["wrapped-kek"]' <<<"$kms_dump")" = "$wrapped" ] ||
+    fail "the header has no cozystack-kek token with the wrapped KEK"
+  [ "$(jq '.keyslots | length' <<<"$kms_dump")" -eq 1 ] || fail "expected exactly one keyslot"
 
-log "revoking the KMS token locks the volume at its next stage"
-bao token revoke -accessor "$accessor"
-k -n "$NS_KMS" delete pod kms --wait=true
-# The next pod must stage again, not find the mapper still open.
-wait_event "$NS_KMS" kms TenantKeyVolumeClosed Closed
-pod "$NS_KMS" kms kms Block "true"
-wait_event "$NS_KMS" kms FailedMount KmsAccessDenied
-stays_pending "$NS_KMS" kms 10
+  log "revoking the KMS token locks the volume at its next stage"
+  bao token revoke -accessor "$accessor"
+  k -n "$NS_KMS" delete pod kms --wait=true
+  # The next pod must stage again, not find the mapper still open.
+  wait_event "$NS_KMS" kms TenantKeyVolumeClosed Closed
+  pod "$NS_KMS" kms kms Block "true"
+  wait_event "$NS_KMS" kms FailedMount KmsAccessDenied
+  stays_pending "$NS_KMS" kms 10
+fi
 
 log "deleting the key locks the volumes once they close"
 k -n "$NS_A" delete secret default.encryption-key
