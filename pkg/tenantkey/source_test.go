@@ -83,8 +83,11 @@ func newTransit(t *testing.T) (*transit, *httptest.Server, map[string]string) {
 	}
 }
 
+// load reads the Secret with its own KMS address on the operator's list.
 func load(data map[string]string) (*luks.KEK, *luks.KEKToken, error) {
-	return (&tenantkey.Loader{Timeout: 2 * time.Second}).Load(context.Background(), data)
+	l := &tenantkey.Loader{Timeout: 2 * time.Second, AllowedAddresses: []string{data["kms-address"]}}
+
+	return l.Load(context.Background(), data)
 }
 
 // checkErr wants err to wrap want and to carry no Secret data.
@@ -163,7 +166,7 @@ func TestKMSFailures(t *testing.T) {
 		},
 		"server error": {
 			reply: func(w http.ResponseWriter, _ *http.Request) {
-				http.Error(w, `{"errors":["internal error"]}`, http.StatusInternalServerError)
+				http.Error(w, `{"errors":["internal error at 10.0.0.7: storage backend"]}`, http.StatusInternalServerError)
 			},
 			want: tenantkey.ErrKMSDecrypt,
 		},
@@ -214,7 +217,71 @@ func TestKMSFailures(t *testing.T) {
 
 			_, _, err := load(data)
 			checkErr(t, err, tc.want, data)
+
+			// What the KMS answered never reaches an error, so never an
+			// Event or a log line either.
+			for _, text := range []string{"internal error", "Vault is sealed", "permission denied", "<html>"} {
+				if strings.Contains(err.Error(), text) {
+					t.Fatalf("the error carries the KMS response: %v", err)
+				}
+			}
 		})
+	}
+}
+
+func TestKMSAddressAllowlist(t *testing.T) {
+	f, srv, data := newTransit(t)
+	host := strings.TrimPrefix(srv.URL, "https://")
+
+	for name, tc := range map[string]struct {
+		allowed []string
+		ok      bool
+	}{
+		"listed":                  {allowed: []string{srv.URL}, ok: true},
+		"listed with a slash":     {allowed: []string{srv.URL + "/"}, ok: true},
+		"listed in upper case":    {allowed: []string{"https://" + strings.ToUpper(host)}, ok: true},
+		"empty list":              {},
+		"another host":            {allowed: []string{"https://kms.example.org:8200"}},
+		"the same host over http": {allowed: []string{"http://" + host}},
+		"a path below it":         {allowed: []string{srv.URL + "/tenant-a"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f.calls = 0
+
+			_, _, err := (&tenantkey.Loader{AllowedAddresses: tc.allowed}).Load(context.Background(), data)
+
+			if tc.ok {
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				return
+			}
+
+			checkErr(t, err, tenantkey.ErrKMSAddressNotAllowed, data)
+
+			if f.calls != 0 {
+				t.Fatal("called a KMS that is not on the list")
+			}
+		})
+	}
+}
+
+func TestNormalizeAddress(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://KMS.example.org":       "https://kms.example.org:443",
+		"https://kms.example.org:8200/": "https://kms.example.org:8200",
+		"https://[::1]:8200/bao":        "https://[::1]:8200/bao",
+	} {
+		if got, err := tenantkey.NormalizeAddress(in); err != nil || got != want {
+			t.Fatalf("%s: %q, %v", in, got, err)
+		}
+	}
+
+	for _, in := range []string{"http://kms.example.org", "https://", "https://u@kms.example.org", "https://kms.example.org?x"} {
+		if _, err := tenantkey.NormalizeAddress(in); err == nil {
+			t.Fatalf("%s must not normalize", in)
+		}
 	}
 }
 
@@ -229,7 +296,9 @@ func TestKMSTimeout(t *testing.T) {
 
 	start := time.Now()
 
-	_, _, err := (&tenantkey.Loader{Timeout: 200 * time.Millisecond}).Load(context.Background(), data)
+	l := &tenantkey.Loader{Timeout: 200 * time.Millisecond, AllowedAddresses: []string{data["kms-address"]}}
+
+	_, _, err := l.Load(context.Background(), data)
 	checkErr(t, err, tenantkey.ErrKMSDecrypt, data)
 
 	if elapsed := time.Since(start); elapsed > 5*time.Second {

@@ -91,7 +91,7 @@ func run(ctx context.Context, o options) error {
 	}
 
 	// Check the result the way the node plugin reads it.
-	got, _, err := (&tenantkey.Loader{}).Load(ctx, data)
+	got, _, err := (&tenantkey.Loader{AllowedAddresses: []string{data[tenantkey.SecretKeyKMSAddress]}}).Load(ctx, data)
 	if err != nil {
 		return err
 	}

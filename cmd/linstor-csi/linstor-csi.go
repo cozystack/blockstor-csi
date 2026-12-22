@@ -40,6 +40,7 @@ import (
 	"github.com/piraeusdatastore/linstor-csi/pkg/driver"
 	lc "github.com/piraeusdatastore/linstor-csi/pkg/linstor/highlevelclient"
 	"github.com/piraeusdatastore/linstor-csi/pkg/luks"
+	"github.com/piraeusdatastore/linstor-csi/pkg/tenantkey"
 	"github.com/piraeusdatastore/linstor-csi/pkg/utils"
 	"github.com/piraeusdatastore/linstor-csi/pkg/volume"
 )
@@ -65,6 +66,7 @@ func main() {
 		disableRWXBlockValidation = flag.Bool("disable-rwx-block-validation", false, "Disable KubeVirt VM ownership validation for RWX block volumes. Volumes on shared storage without DRBD are never validated; coordinating concurrent access is left to the users.")
 		enableConsistencyGroups   = flag.Bool("enable-consistency-groups", false, "Place PVCs sharing a linstor.csi.linbit.com/consistency-group label as separate volumes of one LINSTOR resource (requires running in Kubernetes).")
 		enableSnapshotClasses     = flag.Bool("enable-volume-snapshot-classes", true, "Enable VolumeSnapshotClass handling: reconcile VolumeSnapshotClasses and read snapshot-class parameters (requires running in Kubernetes).")
+		kmsAllowedAddresses       = flag.String("kms-allowed-addresses", "", "Comma-separated https base URLs of the KMS a tenant key Secret may name; a Secret naming any other is refused. Empty allows no KMS.")
 		encryptionPlatformNS      = flag.String("encryption-platform-namespaces", "cozy-public,cozy-velero", "Comma-separated namespaces where CDI clones and Velero data movers create claims for tenant-key volumes that end up in a tenant namespace; the owning namespace is resolved from CDI and Velero objects.")
 	)
 
@@ -224,6 +226,18 @@ func main() {
 	encOpts := driver.EncryptionOptions{
 		PlatformNamespaces: strings.Split(*encryptionPlatformNS, ","),
 		Exec:               luks.OSExecutor{Env: luks.DefaultEnv},
+	}
+
+	for _, a := range strings.Split(*kmsAllowedAddresses, ",") {
+		if a = strings.TrimSpace(a); a == "" {
+			continue
+		}
+
+		if _, err := tenantkey.NormalizeAddress(a); err != nil {
+			log.Fatalf("--kms-allowed-addresses: %s", err)
+		}
+
+		encOpts.KMSAllowedAddresses = append(encOpts.KMSAllowedAddresses, a)
 	}
 
 	encOpts.Manager = luks.NewManager(&luks.Cryptsetup{Exec: encOpts.Exec})

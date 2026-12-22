@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -58,6 +59,9 @@ const DefaultTimeout = 10 * time.Second
 const maxResponseBytes = 1 << 20
 
 var (
+	// ErrKMSAddressNotAllowed is a Secret naming a KMS the operator did not
+	// list.
+	ErrKMSAddressNotAllowed = errors.New("the KMS address is not on the operator's list")
 	// ErrKMSAccessDenied is the KMS refusing the token: revoked, expired, or
 	// without decrypt on the key. A tenant locks its volumes this way.
 	ErrKMSAccessDenied = errors.New("the KMS denied access to the key")
@@ -69,12 +73,48 @@ var (
 type Loader struct {
 	// Timeout bounds a KMS call; DefaultTimeout when zero.
 	Timeout time.Duration
+	// AllowedAddresses are the KMS base URLs a Secret may name, as the
+	// operator lists them. The Secret is written in the tenant's namespace,
+	// so without the list a tenant could make every node send its token, and
+	// the requests, wherever it likes. Empty allows no KMS at all.
+	AllowedAddresses []string
+}
+
+// NormalizeAddress returns the form KMS addresses are compared in: https
+// only, the host in lower case, the port explicit, no trailing slash.
+func NormalizeAddress(address string) (string, error) {
+	u, err := url.Parse(address)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("%q is not an https URL with a host and nothing after the path", address)
+	}
+
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+
+	return "https://" + net.JoinHostPort(strings.ToLower(u.Hostname()), port) + strings.TrimRight(u.EscapedPath(), "/"), nil
+}
+
+func (l *Loader) allowed(address string) bool {
+	want, err := NormalizeAddress(address)
+	if err != nil {
+		return false
+	}
+
+	for _, a := range l.AllowedAddresses {
+		if got, err := NormalizeAddress(a); err == nil && got == want {
+			return true
+		}
+	}
+
+	return false
 }
 
 // Load returns the KEK the Secret data names and, for the KMS source, the
 // token to record in the volume's header. The caller wipes the KEK. Errors
-// wrap luks.ErrInvalidSecret, ErrKMSAccessDenied or ErrKMSDecrypt and never
-// carry Secret data.
+// wrap luks.ErrInvalidSecret, ErrKMSAddressNotAllowed, ErrKMSAccessDenied or
+// ErrKMSDecrypt and never carry Secret data or what the KMS answered.
 func (l *Loader) Load(ctx context.Context, data map[string]string) (*luks.KEK, *luks.KEKToken, error) {
 	_, hasKEK := data[luks.SecretKeyKEK]
 	_, hasWrapped := data[SecretKeyWrappedKEK]
@@ -92,6 +132,10 @@ func (l *Loader) Load(ctx context.Context, data map[string]string) (*luks.KEK, *
 	req, err := parseKMS(data)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	if l == nil || !l.allowed(data[SecretKeyKMSAddress]) {
+		return nil, nil, fmt.Errorf("%w: %s; the node plugin's --kms-allowed-addresses must list it", ErrKMSAddressNotAllowed, data[SecretKeyKMSAddress])
 	}
 
 	key, err := l.decrypt(ctx, req)
@@ -233,35 +277,35 @@ func (l *Loader) decrypt(ctx context.Context, r *kmsRequest) ([]byte, error) {
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		msg := kmsErrors(raw)
-
-		if resp.StatusCode == http.StatusForbidden || strings.Contains(strings.ToLower(msg), "permission denied") {
-			return nil, fmt.Errorf("%w: HTTP %d: %s", ErrKMSAccessDenied, resp.StatusCode, msg)
+		if resp.StatusCode == http.StatusForbidden || deniesPermission(raw) {
+			return nil, fmt.Errorf("%w: HTTP %d", ErrKMSAccessDenied, resp.StatusCode)
 		}
 
-		return nil, fmt.Errorf("%w: HTTP %d: %s", ErrKMSDecrypt, resp.StatusCode, msg)
+		return nil, fmt.Errorf("%w: HTTP %d", ErrKMSDecrypt, resp.StatusCode)
 	}
 
 	return plaintext(raw)
 }
 
-// kmsErrors returns the "errors" a transit-compatible API reports, cut
-// short; never the body itself, which is not ours to log.
-func kmsErrors(raw []byte) string {
+// deniesPermission reports whether a transit-compatible API refused the
+// token. Only the classification is taken from the body; none of it goes
+// into an error, a log line or an Event.
+func deniesPermission(raw []byte) bool {
 	var e struct {
 		Errors []string `json:"errors"`
 	}
 
-	if json.Unmarshal(raw, &e) != nil || len(e.Errors) == 0 {
-		return "no error message"
+	if json.Unmarshal(raw, &e) != nil {
+		return false
 	}
 
-	msg := strings.Join(e.Errors, "; ")
-	if len(msg) > 200 {
-		msg = msg[:200] + "..."
+	for _, msg := range e.Errors {
+		if strings.Contains(strings.ToLower(msg), "permission denied") {
+			return true
+		}
 	}
 
-	return msg
+	return false
 }
 
 // plaintext reads data.plaintext out of a decrypt response without ever

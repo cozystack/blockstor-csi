@@ -1018,7 +1018,7 @@ func TestStageRefusesASecretWithoutAKEK(t *testing.T) {
 // kmsSecret returns a Secret for the KMS source, served by a fake transit
 // endpoint that decrypts "vault:v1:sealed" to testKEK while the token is
 // valid and answers with status otherwise.
-func kmsSecret(t *testing.T, kekID string, status *int) map[string]string {
+func kmsSecret(t *testing.T, e *testEnv, kekID string, status *int) map[string]string {
 	t.Helper()
 
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1036,6 +1036,8 @@ func kmsSecret(t *testing.T, kekID string, status *int) map[string]string {
 	}))
 	t.Cleanup(srv.Close)
 
+	e.d.encryption.keys.AllowedAddresses = append(e.d.encryption.keys.AllowedAddresses, srv.URL)
+
 	return map[string]string{
 		"kek-id":      kekID,
 		"wrapped-kek": "vault:v1:sealed",
@@ -1050,7 +1052,7 @@ func TestStageWithAKMSKey(t *testing.T) {
 	e := newNodeEnv(t, luks.PhaseNew)
 	status := http.StatusOK
 
-	if _, err := e.d.NodeStageVolume(context.Background(), stageReq(kmsSecret(t, "k1", &status), false)); err != nil {
+	if _, err := e.d.NodeStageVolume(context.Background(), stageReq(kmsSecret(t, e, "k1", &status), false)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1075,7 +1077,7 @@ func TestStageRefusesWhatTheKMSRefuses(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			e := newNodeEnv(t, luks.PhaseNew)
 
-			_, err := e.d.NodeStageVolume(context.Background(), stageReq(kmsSecret(t, "k1", &tc.status), false))
+			_, err := e.d.NodeStageVolume(context.Background(), stageReq(kmsSecret(t, e, "k1", &tc.status), false))
 			wantStageReason(t, err, tc.code, tc.reason)
 
 			if len(e.host.Calls) != 0 {
@@ -1095,7 +1097,7 @@ func TestStageRefusesAKMSKeyOfAnotherID(t *testing.T) {
 
 	status := http.StatusOK
 
-	_, err := e.d.NodeStageVolume(context.Background(), stageReq(kmsSecret(t, "k2", &status), false))
+	_, err := e.d.NodeStageVolume(context.Background(), stageReq(kmsSecret(t, e, "k2", &status), false))
 	wantStageReason(t, err, codes.FailedPrecondition, ReasonKeyMismatch)
 }
 
@@ -1103,7 +1105,7 @@ func TestStageRefusesASecretWithBothSources(t *testing.T) {
 	e := newNodeEnv(t, luks.PhaseNew)
 	status := http.StatusOK
 
-	secret := kmsSecret(t, "k1", &status)
+	secret := kmsSecret(t, e, "k1", &status)
 	secret["kek"] = keySecret()["kek"]
 
 	_, err := e.d.NodeStageVolume(context.Background(), stageReq(secret, false))
@@ -1325,4 +1327,19 @@ func TestPlanRefusesADataMoverBackupInATenantKeyClass(t *testing.T) {
 
 	_, err := e.d.planEncryption(context.Background(), createReq("cozy-velero", "backup-1", snapshotSource("snap-1")), params(t, "encryption", "tenant-key"), "", false)
 	wantReason(t, err, codes.FailedPrecondition, ReasonDataMoverUnmapped)
+}
+
+func TestStageRefusesAKMSTheOperatorDidNotList(t *testing.T) {
+	e := newNodeEnv(t, luks.PhaseNew)
+	status := http.StatusOK
+
+	secret := kmsSecret(t, e, "k1", &status)
+	e.d.encryption.keys.AllowedAddresses = []string{"https://kms.example.org"}
+
+	_, err := e.d.NodeStageVolume(context.Background(), stageReq(secret, false))
+	wantStageReason(t, err, codes.FailedPrecondition, ReasonKmsAddressNotAllowed)
+
+	if len(e.host.Calls) != 0 {
+		t.Fatalf("commands ran without a key: %v", e.host.Subcommands())
+	}
 }

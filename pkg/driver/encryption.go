@@ -119,6 +119,8 @@ type EncryptionOptions struct {
 	Manager *luks.Manager
 	// Exec runs mkfs and drbdsetup.
 	Exec luks.Executor
+	// KMSAllowedAddresses are the KMS base URLs a key Secret may name.
+	KMSAllowedAddresses []string
 }
 
 // ConfigureEncryption enables tenant-key volumes.
@@ -128,7 +130,7 @@ func ConfigureEncryption(opts EncryptionOptions) func(*Driver) error {
 			kube:       opts.Kube,
 			luks:       opts.Manager,
 			exec:       opts.Exec,
-			keys:       &tenantkey.Loader{},
+			keys:       &tenantkey.Loader{AllowedAddresses: opts.KMSAllowedAddresses},
 			holdDevice: holdDeviceRW,
 			backend:    d.linstorClient,
 			locks:      map[string]*sync.Mutex{},
@@ -255,6 +257,9 @@ const (
 	// ReasonKmsDecryptFailed: the KMS could not be reached or did not return
 	// the key.
 	ReasonKmsDecryptFailed = "KmsDecryptFailed"
+	// ReasonKmsAddressNotAllowed: the Secret names a KMS the operator did
+	// not list.
+	ReasonKmsAddressNotAllowed = "KmsAddressNotAllowed"
 )
 
 func luksStatusError(method, volID string, err error) error {
@@ -266,6 +271,8 @@ func luksStatusError(method, volID string, err error) error {
 		code, reason = codes.FailedPrecondition, ReasonKeyMalformed
 	case errors.Is(err, luks.ErrNoKey):
 		code, reason = codes.FailedPrecondition, ReasonKeyMismatch
+	case errors.Is(err, tenantkey.ErrKMSAddressNotAllowed):
+		code, reason = codes.FailedPrecondition, ReasonKmsAddressNotAllowed
 	case errors.Is(err, tenantkey.ErrKMSAccessDenied):
 		code, reason = codes.PermissionDenied, ReasonKmsAccessDenied
 	case errors.Is(err, tenantkey.ErrKMSDecrypt):
