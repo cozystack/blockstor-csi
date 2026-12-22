@@ -485,6 +485,27 @@ func TestOpenRefreshesTheToken(t *testing.T) {
 	}
 }
 
+// A node that shares the volume, such as the target of a live migration,
+// opens it but leaves the header to the node that holds it alone.
+func TestOpenSharedLeavesTheToken(t *testing.T) {
+	e := existingKMSVolume(t, wrapped("k1", "vault:v1:old"))
+
+	req := e.req(kek("k1", "p1"), false)
+	req.Token = wrapped("k1", "vault:v1:abc")
+
+	if _, err := e.m.Open(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+
+	if e.host.Count("token") != 0 {
+		t.Fatal("a node without exclusive access rewrote the token")
+	}
+
+	if got := e.host.KEKToken(testDev); got.WrappedKEK != "vault:v1:old" {
+		t.Fatalf("token = %+v", got)
+	}
+}
+
 func TestOpenRefusesAHeaderOfAnotherKEK(t *testing.T) {
 	e := existingKMSVolume(t, wrapped("k-other", "vault:v1:abc"))
 	e.store.State.KEKID = ""

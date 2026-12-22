@@ -308,8 +308,11 @@ func (m *Manager) openExisting(ctx context.Context, req Request, st State) (Resu
 	}
 
 	// The token is touched only once the key has opened the header, so a
-	// Secret that does not match the volume never rewrites it.
-	if req.Token != nil && (tok == nil || *tok != *req.Token) {
+	// Secret that does not match the volume never rewrites it, and only by a
+	// node that holds the volume alone: another node may be writing the same
+	// header, as during a live migration. The token lags behind until the
+	// next stage that runs alone.
+	if req.Token != nil && req.Exclusive && (tok == nil || *tok != *req.Token) {
 		if err := m.C.SetKEKToken(ctx, req.Device, tokID, *req.Token); err != nil {
 			// Closed again, so that the retry takes this path once more
 			// rather than finding the mapper open.
