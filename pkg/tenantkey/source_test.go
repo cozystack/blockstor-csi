@@ -222,6 +222,7 @@ func TestKMSTimeout(t *testing.T) {
 	f, _, data := newTransit(t)
 
 	release := make(chan struct{})
+
 	t.Cleanup(func() { close(release) })
 
 	f.reply = func(http.ResponseWriter, *http.Request) { <-release }

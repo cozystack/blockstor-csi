@@ -1324,5 +1324,5 @@ func TestPlanRefusesADataMoverBackupInATenantKeyClass(t *testing.T) {
 	e.backend.snaps["snap-1"] = &volume.Snapshot{SnapshotId: volume.SnapshotId{SourceName: "pvc-src"}}
 
 	_, err := e.d.planEncryption(context.Background(), createReq("cozy-velero", "backup-1", snapshotSource("snap-1")), params(t, "encryption", "tenant-key"), "", false)
-	wantReason(t, err, codes.FailedPrecondition, ReasonDataMoverRefused)
+	wantReason(t, err, codes.FailedPrecondition, ReasonDataMoverUnmapped)
 }

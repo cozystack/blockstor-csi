@@ -80,9 +80,9 @@ const (
 	// ReasonPVCNamespaceMissing: external-provisioner runs without
 	// --extra-create-metadata.
 	ReasonPVCNamespaceMissing = "PVCNamespaceMissing"
-	// ReasonDataMoverRefused: a Velero data mover backup claim in a
+	// ReasonDataMoverUnmapped: a Velero data mover backup claim in a
 	// tenant-key class, which would back up plaintext.
-	ReasonDataMoverRefused = "DataMoverRefused"
+	ReasonDataMoverUnmapped = "DataMoverUnmapped"
 )
 
 // refuse builds a CreateVolume refusal whose message starts with reason.
@@ -286,7 +286,7 @@ func (d *Driver) planEncryption(ctx context.Context, req *csi.CreateVolumeReques
 	// stages: in a tenant-key class that is the mapper, and the backup would
 	// hold plaintext. Only the class's raw-ciphertext pair is fit for it.
 	if mode == volume.EncryptionTenantKey && res.Kind == resolvedVeleroUpload {
-		return nil, refuse(codes.FailedPrecondition, ReasonDataMoverRefused, req,
+		return nil, refuse(codes.FailedPrecondition, ReasonDataMoverUnmapped, req,
 			"a Velero data mover backup claim in a %q class would back up plaintext; map the class to its %q pair in node-agent's backupPVC configuration", mode, volume.EncryptionRawCiphertext)
 	}
 
