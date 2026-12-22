@@ -17,7 +17,6 @@ import (
 	"github.com/sirupsen/logrus"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
@@ -94,9 +93,6 @@ type encryption struct {
 	exec luks.Executor
 	// keys reads the KEK from the Secret, asking the KMS when it is wrapped.
 	keys *tenantkey.Loader
-	// checkKeyState makes a stage read the owner namespace's
-	// LabelEncryptionState first.
-	checkKeyState bool
 	// holdDevice opens the backing device read-write for the duration of a
 	// stage, which promotes a DRBD Secondary: a Secondary refuses even a
 	// read-only probe while a peer is Primary.
@@ -123,24 +119,19 @@ type EncryptionOptions struct {
 	Manager *luks.Manager
 	// Exec runs mkfs and drbdsetup.
 	Exec luks.Executor
-	// CheckKeyState makes NodeStageVolume refuse a volume whose owner
-	// namespace carries LabelEncryptionState Locked or Destroyed. It needs
-	// Kube and get on namespaces.
-	CheckKeyState bool
 }
 
 // ConfigureEncryption enables tenant-key volumes.
 func ConfigureEncryption(opts EncryptionOptions) func(*Driver) error {
 	return func(d *Driver) error {
 		e := &encryption{
-			kube:          opts.Kube,
-			luks:          opts.Manager,
-			exec:          opts.Exec,
-			keys:          &tenantkey.Loader{},
-			checkKeyState: opts.CheckKeyState,
-			holdDevice:    holdDeviceRW,
-			backend:       d.linstorClient,
-			locks:         map[string]*sync.Mutex{},
+			kube:       opts.Kube,
+			luks:       opts.Manager,
+			exec:       opts.Exec,
+			keys:       &tenantkey.Loader{},
+			holdDevice: holdDeviceRW,
+			backend:    d.linstorClient,
+			locks:      map[string]*sync.Mutex{},
 		}
 
 		if opts.Kube != nil && opts.Dynamic != nil {
@@ -264,57 +255,7 @@ const (
 	// ReasonKmsDecryptFailed: the KMS could not be reached or did not return
 	// the key.
 	ReasonKmsDecryptFailed = "KmsDecryptFailed"
-	// ReasonKeyLocked: the owner namespace's key is locked.
-	ReasonKeyLocked = "KeyLocked"
-	// ReasonKeyDestroyed: the owner namespace's key is destroyed.
-	ReasonKeyDestroyed = "KeyDestroyed"
 )
-
-// LabelEncryptionState on a tenant namespace says whether its key may be
-// used: KeyStateActive, KeyStateLocked or KeyStateDestroyed. A namespace
-// without it is active.
-const LabelEncryptionState = "namespace.cozystack.io/encryption-state"
-
-// Values of LabelEncryptionState.
-const (
-	KeyStateActive    = "Active"
-	KeyStateLocked    = "Locked"
-	KeyStateDestroyed = "Destroyed"
-)
-
-// checkKeyState refuses a stage while the owner namespace's key is locked or
-// destroyed. It fails closed: a state it cannot read or does not know stops
-// the stage too.
-func (d *Driver) checkKeyState(ctx context.Context, method, volID, owner string) error {
-	if !d.encryption.checkKeyState {
-		return nil
-	}
-
-	if d.encryption.kube == nil {
-		return status.Errorf(codes.FailedPrecondition, "%s failed for %s: the key state check is on but the plugin has no Kubernetes client", method, volID)
-	}
-
-	owner = fromProp(owner)
-	if owner == "" {
-		return status.Errorf(codes.FailedPrecondition, "%s failed for %s: the volume records no owner namespace", method, volID)
-	}
-
-	ns, err := d.encryption.kube.CoreV1().Namespaces().Get(ctx, owner, metav1.GetOptions{})
-	if err != nil {
-		return status.Errorf(codes.Unavailable, "%s failed for %s: cannot read the key state of namespace %s: %v", method, volID, owner, err)
-	}
-
-	switch state := ns.Labels[LabelEncryptionState]; state {
-	case "", KeyStateActive:
-		return nil
-	case KeyStateLocked:
-		return status.Errorf(codes.FailedPrecondition, "%s: %s failed for %s: the key of namespace %s is locked", ReasonKeyLocked, method, volID, owner)
-	case KeyStateDestroyed:
-		return status.Errorf(codes.FailedPrecondition, "%s: %s failed for %s: the key of namespace %s is destroyed", ReasonKeyDestroyed, method, volID, owner)
-	default:
-		return status.Errorf(codes.FailedPrecondition, "%s failed for %s: namespace %s has %s %q, which this plugin does not know", method, volID, owner, LabelEncryptionState, state)
-	}
-}
 
 func luksStatusError(method, volID string, err error) error {
 	code := codes.Internal
@@ -415,6 +356,13 @@ func (d *Driver) stageTenantKey(ctx context.Context, req *csi.NodeStageVolumeReq
 
 	defer d.encryption.lock(volID.String())()
 
+	kek, token, err := d.encryption.keys.Load(ctx, req.GetSecrets())
+	if err != nil {
+		return nil, luksStatusError(method, req.GetVolumeId(), err)
+	}
+
+	defer kek.Wipe()
+
 	props, err := d.encryption.backend.ResourceDefinitionProps(ctx, volID.ResourceName)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "%s failed for %s: %v", method, req.GetVolumeId(), err)
@@ -423,18 +371,6 @@ func (d *Driver) stageTenantKey(ctx context.Context, req *csi.NodeStageVolumeReq
 	if props[PropEncryptionMode] != volume.EncryptionTenantKey {
 		return nil, status.Errorf(codes.FailedPrecondition, "%s failed for %s: the volume context asks for a tenant key but the volume was not provisioned as one", method, req.GetVolumeId())
 	}
-
-	// Before the key is fetched, so a locked tenant's KMS is not even asked.
-	if err := d.checkKeyState(ctx, method, req.GetVolumeId(), props[PropEncryptionOwner]); err != nil {
-		return nil, err
-	}
-
-	kek, token, err := d.encryption.keys.Load(ctx, req.GetSecrets())
-	if err != nil {
-		return nil, luksStatusError(method, req.GetVolumeId(), err)
-	}
-
-	defer kek.Wipe()
 
 	device, err := d.devicePath(ctx, volID, req.GetPublishContext())
 	if err != nil {

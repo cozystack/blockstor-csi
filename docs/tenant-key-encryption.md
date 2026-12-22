@@ -100,10 +100,7 @@ Key refusals start their message with a stable reason word, `<Reason>: <message>
 | `KeyMismatch` | `FailedPrecondition` | the volume or its header token is recorded under another KEK ID, or the KEK opens no keyslot of the header |
 | `KmsAccessDenied` | `PermissionDenied` | the KMS refused the token: revoked, expired, or without `decrypt` on the key |
 | `KmsDecryptFailed` | `Unavailable` | the KMS was not reached in time, answered with another error, or returned no 32-byte key |
-| `KeyLocked` | `FailedPrecondition` | with `--check-encryption-state`, the owner namespace is labeled `namespace.cozystack.io/encryption-state: Locked` |
-| `KeyDestroyed` | `FailedPrecondition` | with `--check-encryption-state`, the owner namespace is labeled `namespace.cozystack.io/encryption-state: Destroyed` |
 
-With `--check-encryption-state` (off by default) the node plugin reads that label of the volume's owner namespace before it fetches the key, so a locked tenant's KMS is not even asked. A namespace without the label, or with `Active`, stages as before. The check fails closed: a namespace it cannot read stops the stage with `Unavailable`, a value it does not know with `FailedPrecondition`. It needs `get` on namespaces, in its own ClusterRole in [`deploy/tenant-key/rbac.yaml`](../deploy/tenant-key/rbac.yaml) to be bound only when the flag is on.
 
 ## State on the resource definition
 
